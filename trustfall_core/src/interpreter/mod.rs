@@ -746,6 +746,150 @@ pub trait Adapter<'vertex> {
     ) -> ContextOutcomeIterator<'vertex, V, bool>;
 }
 
+/// An [`Adapter`] whose resolvers can fail.
+///
+/// Implement this trait instead of [`Adapter`] for a data source that can fail while
+/// it is being queried: one behind a network, for instance. An adapter that cannot fail
+/// should implement [`Adapter`] or [`BasicAdapter`](self::basic_adapter::BasicAdapter),
+/// which have no errors to handle. Every [`Adapter`] is a [`FallibleAdapter`] as well,
+/// so code written for this trait accepts both.
+///
+/// Each method has the contract of the [`Adapter`] method with the same name,
+/// and reports a failure in place of whichever item it could not produce:
+/// - A starting vertex or a neighbor that could not be produced is an `Err`
+///   in the iterator of vertices. The vertices before and after it are unaffected.
+/// - A property value or a coercion that could not be resolved is an `Err` in place of
+///   the outcome. Its context is still returned, in order, like every other context.
+///
+/// There is no separate way to report that an edge could not be looked up at all.
+/// Its neighbors are then an iterator of that one `Err`.
+pub trait FallibleAdapter<'vertex> {
+    /// The type of vertices in the dataset this adapter queries. See [`Adapter::Vertex`].
+    type Vertex: Clone + Debug + 'vertex;
+
+    /// What this adapter reports when it fails.
+    ///
+    /// This need not be `Send`, `Sync`, or an [`Error`](std::error::Error), so types
+    /// like `anyhow::Error` and `Box<dyn Error>` work, as do errors that are tied to one thread.
+    type Error: Debug + 'static;
+
+    /// Like [`Adapter::resolve_starting_vertices`], yielding an `Err` for each vertex
+    /// that could not be produced.
+    fn resolve_starting_vertices(
+        &self,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveInfo,
+    ) -> VertexIterator<'vertex, Result<Self::Vertex, Self::Error>>;
+
+    /// Like [`Adapter::resolve_property`], with an `Err` as the outcome of each context
+    /// whose property value could not be resolved.
+    fn resolve_property<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextIterator<'vertex, V>,
+        type_name: &Arc<str>,
+        property_name: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeIterator<'vertex, V, Result<FieldValue, Self::Error>>;
+
+    /// Like [`Adapter::resolve_neighbors`], with each context's iterator of neighbors
+    /// yielding an `Err` for each neighbor that could not be produced.
+    #[allow(clippy::type_complexity)]
+    fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextIterator<'vertex, V>,
+        type_name: &Arc<str>,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveEdgeInfo,
+    ) -> ContextOutcomeIterator<
+        'vertex,
+        V,
+        VertexIterator<'vertex, Result<Self::Vertex, Self::Error>>,
+    >;
+
+    /// Like [`Adapter::resolve_coercion`], with an `Err` as the outcome of each context
+    /// whose vertex could not be checked.
+    fn resolve_coercion<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextIterator<'vertex, V>,
+        type_name: &Arc<str>,
+        coerce_to_type: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeIterator<'vertex, V, Result<bool, Self::Error>>;
+}
+
+impl<'vertex, T: Adapter<'vertex>> FallibleAdapter<'vertex> for T {
+    type Vertex = T::Vertex;
+
+    type Error = std::convert::Infallible;
+
+    fn resolve_starting_vertices(
+        &self,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveInfo,
+    ) -> VertexIterator<'vertex, Result<Self::Vertex, Self::Error>> {
+        Box::new(
+            Adapter::resolve_starting_vertices(self, edge_name, parameters, resolve_info).map(Ok),
+        )
+    }
+
+    fn resolve_property<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextIterator<'vertex, V>,
+        type_name: &Arc<str>,
+        property_name: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeIterator<'vertex, V, Result<FieldValue, Self::Error>> {
+        Box::new(
+            Adapter::resolve_property(self, contexts, type_name, property_name, resolve_info)
+                .map(|(context, value)| (context, Ok(value))),
+        )
+    }
+
+    fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextIterator<'vertex, V>,
+        type_name: &Arc<str>,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveEdgeInfo,
+    ) -> ContextOutcomeIterator<
+        'vertex,
+        V,
+        VertexIterator<'vertex, Result<Self::Vertex, Self::Error>>,
+    > {
+        Box::new(
+            Adapter::resolve_neighbors(
+                self,
+                contexts,
+                type_name,
+                edge_name,
+                parameters,
+                resolve_info,
+            )
+            .map(|(context, neighbors)| {
+                let neighbors: VertexIterator<'vertex, _> = Box::new(neighbors.map(Ok));
+                (context, neighbors)
+            }),
+        )
+    }
+
+    fn resolve_coercion<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextIterator<'vertex, V>,
+        type_name: &Arc<str>,
+        coerce_to_type: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeIterator<'vertex, V, Result<bool, Self::Error>> {
+        Box::new(
+            Adapter::resolve_coercion(self, contexts, type_name, coerce_to_type, resolve_info)
+                .map(|(context, can_coerce)| (context, Ok(can_coerce))),
+        )
+    }
+}
+
 /// Attempt to dereference a value to a `&V`, returning `None` if the value did not contain a `V`.
 ///
 /// This trait allows types that may contain a `V` to be projected down to a `Option<&V>`.
