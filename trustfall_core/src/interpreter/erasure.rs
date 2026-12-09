@@ -7,8 +7,23 @@
 //! The interpreter is generic over which type that is, and over the combinators that build one
 //! stage from another. That choice is an [`Erasure`], and it is made by the kind of adapter
 //! being queried, which is what lets the interpreter itself be written only once.
+//!
+//! # Rows that fail
+//!
+//! A stage produces rows, and a row may have failed: producing it required something
+//! of the adapter that the adapter could not provide. The combinators only ever show
+//! the interpreter the rows that have not failed, and carry the failed ones along in their place
+//! in the order. Query logic is therefore written as though nothing could fail, except where
+//! a failure means more than that, as when a failed element fails a whole `@fold`.
+//!
+//! # Reading stages
+//!
+//! The interpreter does not read a stage itself. It asks the erasure to, through combinators
+//! such as [`Erasure::expand`] and [`Erasure::try_collect`], which are also where a failure
+//! that means more is dealt with. Each erasure reads its stages as their type requires:
+//! the one for [`Adapter`] reads its iterators just as an interpreter for `Adapter` alone would.
 
-use std::{fmt::Debug, sync::Arc};
+use std::{convert::Infallible, fmt::Debug, sync::Arc};
 
 use crate::ir::{EdgeParameters, FieldValue};
 
@@ -19,7 +34,10 @@ use super::{
 
 /// A choice of the type that stands in for every stage of a query's pipeline.
 pub(super) trait Erasure: 'static {
-    type Stage<'a, T: 'a>: Iterator<Item = T> + 'a;
+    /// Why a row failed. An erasure whose rows cannot fail uses [`Infallible`].
+    type Error;
+
+    type Stage<'a, T: 'a>: 'a;
 
     fn erase<'a, T: 'a>(iterator: impl Iterator<Item = T> + 'a) -> Self::Stage<'a, T>;
 
@@ -44,6 +62,31 @@ pub(super) trait Erasure: 'static {
         stage: Self::Stage<'a, (T, Self::Stage<'a, X::Neighbor>)>,
         f: impl FnMut(T) -> X + 'a,
     ) -> Self::Stage<'a, X::Row>;
+
+    /// Like `map`, for an `f` that can also fail the row.
+    fn try_map<'a, T: 'a, U: 'a>(
+        stage: Self::Stage<'a, T>,
+        f: impl FnMut(T) -> Result<U, Self::Error> + 'a,
+    ) -> Self::Stage<'a, U>;
+
+    /// Like `filter_map`, for an `f` that can also fail the row.
+    fn try_filter_map<'a, T: 'a, U: 'a>(
+        stage: Self::Stage<'a, T>,
+        f: impl FnMut(T) -> Result<Option<U>, Self::Error> + 'a,
+    ) -> Self::Stage<'a, U>;
+
+    /// Collects up to `limit` rows, stopping at the first that failed.
+    fn try_collect<'a, T: 'a>(
+        stage: Self::Stage<'a, T>,
+        limit: usize,
+    ) -> Result<Vec<T>, Self::Error>;
+
+    /// Adds every row of the stage to `rows` with `add`, stopping at the first that failed.
+    fn try_fold<'a, T: 'a, A>(
+        stage: Self::Stage<'a, T>,
+        rows: A,
+        add: impl FnMut(&mut A, T),
+    ) -> Result<A, Self::Error>;
 }
 
 /// How a row becomes rows, one for each of its neighbors and perhaps one more at the end.
@@ -67,8 +110,9 @@ pub(super) trait Expansion {
 /// Without it, every call passing a stage to a function generic over `E` would have to name `E`.
 pub(super) struct Erased<'a, E: Erasure, T: 'a>(pub(super) E::Stage<'a, T>);
 
-/// These combinators take precedence over the [`Iterator`] ones with the same names.
-/// Each returns a stage that is already erased, ready for the next one to be built on it.
+/// The combinators of `E`, each returning a stage that is already erased,
+/// ready for the next one to be built on it. Their functions see only the rows
+/// that have not failed.
 impl<'a, E: Erasure, T: 'a> Erased<'a, E, T> {
     pub(super) fn new(iterator: impl Iterator<Item = T> + 'a) -> Self {
         Self(E::erase(iterator))
@@ -88,6 +132,30 @@ impl<'a, E: Erasure, T: 'a> Erased<'a, E, T> {
     ) -> Erased<'a, E, I::Item> {
         Erased(E::flat_map(self.0, f))
     }
+
+    pub(super) fn try_map<U: 'a>(
+        self,
+        f: impl FnMut(T) -> Result<U, E::Error> + 'a,
+    ) -> Erased<'a, E, U> {
+        Erased(E::try_map(self.0, f))
+    }
+
+    pub(super) fn try_filter_map<U: 'a>(
+        self,
+        f: impl FnMut(T) -> Result<Option<U>, E::Error> + 'a,
+    ) -> Erased<'a, E, U> {
+        Erased(E::try_filter_map(self.0, f))
+    }
+
+    /// Collects up to `limit` rows, stopping at the first that failed.
+    pub(super) fn try_collect(self, limit: usize) -> Result<Vec<T>, E::Error> {
+        E::try_collect(self.0, limit)
+    }
+
+    /// Adds every row to `rows` with `add`, stopping at the first that failed.
+    pub(super) fn try_fold<A>(self, rows: A, add: impl FnMut(&mut A, T)) -> Result<A, E::Error> {
+        E::try_fold(self.0, rows, add)
+    }
 }
 
 /// A stage whose rows come with stages of their neighbors.
@@ -100,18 +168,6 @@ impl<'a, E: Erasure, T: 'a, Neighbors: 'a> Erased<'a, E, (T, Neighbors)> {
         E: Erasure<Stage<'a, X::Neighbor> = Neighbors>,
     {
         Erased(E::expand(self.0, f))
-    }
-}
-
-impl<'a, E: Erasure, T: 'a> Iterator for Erased<'a, E, T> {
-    type Item = T;
-
-    fn next(&mut self) -> Option<T> {
-        self.0.next()
-    }
-
-    fn size_hint(&self) -> (usize, Option<usize>) {
-        self.0.size_hint()
     }
 }
 
@@ -166,6 +222,7 @@ pub(super) type ContextOutcomes<'vertex, A, O, V = <A as ErasedAdapter<'vertex>>
     Erased<'vertex, <A as ErasedAdapter<'vertex>>::Erasure, (DataContext<V>, O)>;
 
 /// The neighbors that the [`ErasedAdapter`] `A` resolves for one context.
+/// Each of them is a row of its own, and so may fail by itself.
 ///
 /// This is the stage type itself, rather than [`Erased`], so that it is the same type as
 /// the one the adapter produced: the outcomes holding it then need no conversion.
@@ -181,6 +238,8 @@ pub(super) type Neighbors<'vertex, A> = <<A as ErasedAdapter<'vertex>>::Erasure 
 pub(super) struct BoxedIterators;
 
 impl Erasure for BoxedIterators {
+    type Error = Infallible;
+
     type Stage<'a, T: 'a> = Box<dyn Iterator<Item = T> + 'a>;
 
     fn erase<'a, T: 'a>(iterator: impl Iterator<Item = T> + 'a) -> Self::Stage<'a, T> {
@@ -213,6 +272,44 @@ impl Erasure for BoxedIterators {
         f: impl FnMut(T) -> X + 'a,
     ) -> Self::Stage<'a, X::Row> {
         Box::new(Expanded { rows: stage, f, current: None })
+    }
+
+    fn try_map<'a, T: 'a, U: 'a>(
+        stage: Self::Stage<'a, T>,
+        mut f: impl FnMut(T) -> Result<U, Infallible> + 'a,
+    ) -> Self::Stage<'a, U> {
+        Box::new(stage.map(move |row| {
+            let Ok(row) = f(row);
+            row
+        }))
+    }
+
+    fn try_filter_map<'a, T: 'a, U: 'a>(
+        stage: Self::Stage<'a, T>,
+        mut f: impl FnMut(T) -> Result<Option<U>, Infallible> + 'a,
+    ) -> Self::Stage<'a, U> {
+        Box::new(stage.filter_map(move |row| {
+            let Ok(row) = f(row);
+            row
+        }))
+    }
+
+    fn try_collect<'a, T: 'a>(
+        stage: Self::Stage<'a, T>,
+        limit: usize,
+    ) -> Result<Vec<T>, Infallible> {
+        Ok(stage.take(limit).collect())
+    }
+
+    fn try_fold<'a, T: 'a, A>(
+        stage: Self::Stage<'a, T>,
+        mut rows: A,
+        mut add: impl FnMut(&mut A, T),
+    ) -> Result<A, Infallible> {
+        for row in stage {
+            add(&mut rows, row);
+        }
+        Ok(rows)
     }
 }
 

@@ -369,54 +369,44 @@ fn get_min_fold_count_limit(carrier: &mut QueryCarrier, fold: &IRFold) -> Option
     result
 }
 
-fn collect_fold_elements<'query, Vertex: Clone + Debug + 'query>(
-    mut iterator: impl Iterator<Item = DataContext<Vertex>> + 'query,
+/// Returns `Ok(None)` for a fold that a filter on its size is sure to discard.
+///
+/// A fold with a failed element has failed as a whole, since leaving the element out would
+/// produce a fold that looks complete and is not. The element's error is then returned.
+fn collect_fold_elements<'query, E: Erasure, Vertex: Clone + Debug + 'query>(
+    iterator: Erased<'query, E, DataContext<Vertex>>,
     max_fold_count_limit: &Option<usize>,
     min_fold_count_limit: &Option<usize>,
-) -> Option<Vec<DataContext<Vertex>>> {
-    // If we must collect the fold up to our upperbound of `max_fold_count_limit`,
-    // then we won't use our lowerbound of `min_fold_count_limit`, as by definition
-    // the upperbound will be larger than the lowerbound.
-    if let Some(max_fold_count_limit) = max_fold_count_limit {
+) -> Result<Option<Vec<DataContext<Vertex>>>, E::Error> {
+    let limit = match (max_fold_count_limit, min_fold_count_limit) {
+        // If we must collect the fold up to our upperbound of `max_fold_count_limit`,
+        // then we won't use our lowerbound of `min_fold_count_limit`, as by definition
+        // the upperbound will be larger than the lowerbound.
+        //
         // If this fold has more than `max_fold_count_limit` elements,
         // it will get filtered out by a post-fold filter.
         // Pulling elements from `iterator` causes computations and data fetches to happen,
         // and as an optimization we'd like to stop pulling elements as soon as possible.
         // If we are able to pull more than `max_fold_count_limit + 1` elements,
         // we know that this fold is going to get filtered out, so we might as well
-        // stop materializing its elements early. Limit the max allocation size since
-        // it might not always be fully used.
-        let mut fold_elements = Vec::with_capacity((*max_fold_count_limit).min(16));
+        // stop materializing its elements early.
+        (Some(max_fold_count_limit), _) => max_fold_count_limit.saturating_add(1),
+        // Some queries may be able to be optimized by only partially expanding the fold,
+        // just enough to check any filters that may be applied to the fold count.
+        (None, Some(min_fold_count_limit)) => *min_fold_count_limit,
+        // We weren't able to find any early-termination condition for materializing the fold,
+        // so materialize the whole thing and return it.
+        (None, None) => usize::MAX,
+    };
 
-        let mut stopped_early = false;
-        for _ in 0..*max_fold_count_limit {
-            if let Some(element) = iterator.next() {
-                fold_elements.push(element);
-            } else {
-                stopped_early = true;
-                break;
-            }
-        }
-
-        if !stopped_early && iterator.next().is_some() {
-            // There are more elements than the max size allowed by the filters on this fold.
-            // It's going to get filtered out anyway, so we can avoid materializing the rest.
-            return None;
-        }
-
-        Some(fold_elements)
-    } else {
-        let collected = match min_fold_count_limit {
-            // Some queries may be able to be optimized by only partially expanding the fold,
-            // just enough to check any filters that may be applied to the fold count.
-            Some(min_fold_count_limit) => iterator.take(*min_fold_count_limit).collect(),
-            // We weren't able to find any early-termination condition for materializing the fold,
-            // so materialize the whole thing and return it.
-            _ => iterator.collect(),
-        };
-
-        Some(collected)
+    let fold_elements = iterator.try_collect(limit)?;
+    if max_fold_count_limit.is_some_and(|limit| fold_elements.len() > limit) {
+        // There are more elements than the max size allowed by the filters on this fold.
+        // It's going to get filtered out anyway, so we can avoid materializing the rest.
+        return Ok(None);
     }
+
+    Ok(Some(fold_elements))
 }
 
 /// Whether this fold or any descendant produces an output.
@@ -575,7 +565,7 @@ fn compute_fold<'query, AdapterT: ErasedAdapter<'query> + 'query>(
         };
 
     let moved_fold = fold.clone();
-    let folded_iterator = edge_iterator.filter_map(move |(mut context, neighbors)| {
+    let folded_iterator = edge_iterator.try_filter_map(move |(mut context, neighbors)| {
         let imported_tags = context.imported_tags.clone();
 
         let neighbor_contexts = Erased(neighbors).map(move |x| {
@@ -595,9 +585,14 @@ fn compute_fold<'query, AdapterT: ErasedAdapter<'query> + 'query>(
         // This is not the same as having *zero* elements: nonexistent != empty.
         let fold_exists = context.vertices[&expanding_from_vid].is_some();
         let fold_elements = if fold_exists {
-            // N.B.: Note the `?` at the end here!
+            // N.B.: Note the `else` at the end here!
             //       This lets us early-discard folds that failed a post-processing filter.
-            Some(collect_fold_elements(computed_iterator, &max_fold_size, &min_fold_size)?)
+            let Some(elements) =
+                collect_fold_elements(computed_iterator, &max_fold_size, &min_fold_size)?
+            else {
+                return Ok(None);
+            };
+            Some(elements)
         } else {
             None
         };
@@ -609,7 +604,7 @@ fn compute_fold<'query, AdapterT: ErasedAdapter<'query> + 'query>(
             context.imported_tags.remove(imported_tag).unwrap();
         }
 
-        Some(context)
+        Ok(Some(context))
     });
 
     // Apply post-fold filters.
@@ -633,7 +628,7 @@ fn compute_fold<'query, AdapterT: ErasedAdapter<'query> + 'query>(
     let cloned_adapter = adapter.clone();
     let mut cloned_carrier = carrier.clone();
     let fold_component = fold.component.clone();
-    post_filtered_iterator.map(move |mut ctx| {
+    post_filtered_iterator.try_map(move |mut ctx| {
         let fold_elements = &ctx.folded_contexts[&fold_eid];
         debug_assert_eq!(
             // Two ways to check if the `@fold` is inside an `@optional` that didn't exist:
@@ -716,33 +711,35 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
                 });
             }
 
-            for mut folded_context in output_iterator {
-                for (key, value) in folded_context.folded_values {
-                    folded_values
-                        .entry(key)
-                        .or_insert_with(|| Some(ValueOrVec::Vec(vec![])))
-                        .as_mut()
-                        .expect("not Some")
-                        .as_mut_vec()
-                        .expect("not a Vec")
-                        .push(value.unwrap_or(ValueOrVec::Value(FieldValue::Null)));
-                }
+            // An output that failed to resolve for one element fails the whole fold.
+            folded_values =
+                output_iterator.try_fold(folded_values, |folded_values, mut folded_context| {
+                    for (key, value) in folded_context.folded_values {
+                        folded_values
+                            .entry(key)
+                            .or_insert_with(|| Some(ValueOrVec::Vec(vec![])))
+                            .as_mut()
+                            .expect("not Some")
+                            .as_mut_vec()
+                            .expect("not a Vec")
+                            .push(value.unwrap_or(ValueOrVec::Value(FieldValue::Null)));
+                    }
 
-                // We pushed values onto folded_context.values with output names in increasing order
-                // and we are now popping from the back. That means we're getting the highest name
-                // first, so we should reverse our output_names iteration order.
-                for output in output_names.iter().rev() {
-                    let value = folded_context.values.pop().unwrap();
-                    folded_values
-                        .get_mut(&(fold_eid, output.clone()))
-                        .expect("key not present")
-                        .as_mut()
-                        .expect("value was None")
-                        .as_mut_vec()
-                        .expect("not a Vec")
-                        .push(ValueOrVec::Value(value));
-                }
-            }
+                    // We pushed values onto folded_context.values with output names in increasing order
+                    // and we are now popping from the back. That means we're getting the highest name
+                    // first, so we should reverse our output_names iteration order.
+                    for output in output_names.iter().rev() {
+                        let value = folded_context.values.pop().unwrap();
+                        folded_values
+                            .get_mut(&(fold_eid, output.clone()))
+                            .expect("key not present")
+                            .as_mut()
+                            .expect("value was None")
+                            .as_mut_vec()
+                            .expect("not a Vec")
+                            .push(ValueOrVec::Value(value));
+                    }
+                })?;
         };
 
         let prior_folded_values_count = ctx.folded_values.len();
@@ -752,7 +749,7 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
         // Ensure the merged maps had disjoint keys.
         assert_eq!(ctx.folded_values.len(), prior_folded_values_count + new_folded_values_count);
 
-        ctx
+        Ok(ctx)
     })
 }
 
