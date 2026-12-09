@@ -16,7 +16,7 @@ use crate::{
 use super::{
     Adapter, AsVertex, DataContext, InterpretedQuery, ResolveEdgeInfo, ResolveInfo, TaggedValue,
     ValueOrVec,
-    erasure::{ContextOutcomes, Contexts, Erased, ErasedAdapter, Erasure},
+    erasure::{ContextOutcomes, Contexts, Erased, ErasedAdapter, Erasure, Expansion},
     error::QueryArgumentsError,
     filtering::apply_filter,
 };
@@ -932,55 +932,29 @@ fn compute_local_field<'query, AdapterT: ErasedAdapter<'query>>(
     })
 }
 
-struct EdgeExpander<'query, E: Erasure, Vertex: Clone + Debug + 'query> {
+/// Expands a context along an edge, given the neighbors on the other side one at a time.
+struct EdgeExpander<Vertex> {
     context: DataContext<Vertex>,
-    neighbors: E::Stage<'query, Vertex>,
     is_optional_edge: bool,
     has_neighbors: bool,
-    neighbors_ended: bool,
-    ended: bool,
 }
 
-impl<'query, E: Erasure, Vertex: Clone + Debug + 'query> EdgeExpander<'query, E, Vertex> {
-    pub fn new(
-        context: DataContext<Vertex>,
-        neighbors: E::Stage<'query, Vertex>,
-        is_optional_edge: bool,
-    ) -> EdgeExpander<'query, E, Vertex> {
-        EdgeExpander {
-            context,
-            neighbors,
-            is_optional_edge,
-            has_neighbors: false,
-            neighbors_ended: false,
-            ended: false,
-        }
+impl<Vertex: Clone + Debug> EdgeExpander<Vertex> {
+    pub fn new(context: DataContext<Vertex>, is_optional_edge: bool) -> EdgeExpander<Vertex> {
+        EdgeExpander { context, is_optional_edge, has_neighbors: false }
     }
 }
 
-impl<'query, E: Erasure, Vertex: Clone + Debug + 'query> Iterator
-    for EdgeExpander<'query, E, Vertex>
-{
-    type Item = DataContext<Vertex>;
+impl<Vertex: Clone + Debug> Expansion for EdgeExpander<Vertex> {
+    type Neighbor = Vertex;
+    type Row = DataContext<Vertex>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if self.ended {
-            return None;
-        }
+    fn neighbor(&mut self, neighbor: Vertex) -> DataContext<Vertex> {
+        self.has_neighbors = true;
+        self.context.split_and_move_to_vertex(Some(neighbor))
+    }
 
-        if !self.neighbors_ended {
-            let neighbor = self.neighbors.next();
-            if neighbor.is_some() {
-                self.has_neighbors = true;
-                return Some(self.context.split_and_move_to_vertex(neighbor));
-            } else {
-                self.neighbors_ended = true;
-            }
-        }
-
-        assert!(self.neighbors_ended);
-        self.ended = true;
-
+    fn end(&mut self) -> Option<DataContext<Vertex>> {
         // If there's no current vertex, there couldn't possibly be neighbors.
         // If this assertion trips, the adapter's resolve_neighbors() implementation illegally
         // returned neighbors for a non-existent vertex.
@@ -1078,9 +1052,7 @@ fn expand_non_recursive_edge<'query, AdapterT: ErasedAdapter<'query>>(
     );
     carrier.query = Some(resolve_info.into_inner());
 
-    edge_iterator.flat_map(move |(context, neighbor_iterator)| {
-        EdgeExpander::<AdapterT::Erasure, _>::new(context, neighbor_iterator, is_optional)
-    })
+    edge_iterator.expand(move |context| EdgeExpander::new(context, is_optional))
 }
 
 /// Apply all the operations needed at entry into a new vertex:
@@ -1209,78 +1181,53 @@ fn perform_one_recursive_edge_expansion<'query, AdapterT: ErasedAdapter<'query>>
     );
     carrier.query = Some(resolve_info.into_inner());
 
-    let result_iterator: Contexts<'query, AdapterT> =
-        edge_iterator.flat_map(move |(context, neighbor_iterator)| {
-            RecursiveEdgeExpander::<AdapterT::Erasure, _>::new(context, neighbor_iterator)
-        });
-
-    result_iterator
+    edge_iterator.expand(RecursiveEdgeExpander::new)
 }
 
-struct RecursiveEdgeExpander<'query, E: Erasure, Vertex: Clone + Debug + 'query> {
+struct RecursiveEdgeExpander<Vertex> {
     context: Option<DataContext<Vertex>>,
     neighbor_base: Option<DataContext<Vertex>>,
-    neighbors: E::Stage<'query, Vertex>,
     has_neighbors: bool,
-    neighbors_ended: bool,
 }
 
-impl<'query, E: Erasure, Vertex: Clone + Debug + 'query> RecursiveEdgeExpander<'query, E, Vertex> {
-    pub fn new(
-        context: DataContext<Vertex>,
-        neighbors: E::Stage<'query, Vertex>,
-    ) -> RecursiveEdgeExpander<'query, E, Vertex> {
-        RecursiveEdgeExpander {
-            context: Some(context),
-            neighbor_base: None,
-            neighbors,
-            has_neighbors: false,
-            neighbors_ended: false,
-        }
+impl<Vertex: Clone + Debug> RecursiveEdgeExpander<Vertex> {
+    pub fn new(context: DataContext<Vertex>) -> RecursiveEdgeExpander<Vertex> {
+        RecursiveEdgeExpander { context: Some(context), neighbor_base: None, has_neighbors: false }
     }
 }
 
-impl<'query, E: Erasure, Vertex: Clone + Debug + 'query> Iterator
-    for RecursiveEdgeExpander<'query, E, Vertex>
-{
-    type Item = DataContext<Vertex>;
+impl<Vertex: Clone + Debug> Expansion for RecursiveEdgeExpander<Vertex> {
+    type Neighbor = Vertex;
+    type Row = DataContext<Vertex>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if !self.neighbors_ended {
-            let neighbor = self.neighbors.next();
+    fn neighbor(&mut self, neighbor: Vertex) -> DataContext<Vertex> {
+        if let Some(context) = self.context.take() {
+            // Prep a neighbor base context for future use, since we're moving
+            // the "self" context out.
+            self.neighbor_base = Some(context.split_and_move_to_vertex(None));
 
-            if let Some(vertex) = neighbor {
-                if let Some(context) = self.context.take() {
-                    // Prep a neighbor base context for future use, since we're moving
-                    // the "self" context out.
-                    self.neighbor_base = Some(context.split_and_move_to_vertex(None));
+            // Attach the "self" context as a piggyback rider on the neighbor.
+            let mut neighbor_context = context.split_and_move_to_vertex(Some(neighbor));
+            neighbor_context
+                .piggyback
+                .get_or_insert_with(Default::default)
+                .push(context.ensure_suspended());
+            neighbor_context
+        } else {
+            // The "self" vertex has already been moved out, so use the neighbor base context
+            // as the starting point for constructing a new context.
+            self.neighbor_base.as_ref().unwrap().split_and_move_to_vertex(Some(neighbor))
+        }
+    }
 
-                    // Attach the "self" context as a piggyback rider on the neighbor.
-                    let mut neighbor_context = context.split_and_move_to_vertex(Some(vertex));
-                    neighbor_context
-                        .piggyback
-                        .get_or_insert_with(Default::default)
-                        .push(context.ensure_suspended());
-                    return Some(neighbor_context);
-                } else {
-                    // The "self" vertex has already been moved out, so use the neighbor base context
-                    // as the starting point for constructing a new context.
-                    return Some(
-                        self.neighbor_base.as_ref().unwrap().split_and_move_to_vertex(Some(vertex)),
-                    );
-                }
-            } else {
-                self.neighbors_ended = true;
-
-                // If there's no current vertex, there couldn't possibly be neighbors.
-                // If this assertion trips, the adapter's resolve_neighbors() implementation
-                // illegally returned neighbors for a non-existent vertex.
-                if let Some(context) = &self.context
-                    && context.active_vertex.is_none()
-                {
-                    assert!(!self.has_neighbors);
-                }
-            }
+    fn end(&mut self) -> Option<DataContext<Vertex>> {
+        // If there's no current vertex, there couldn't possibly be neighbors.
+        // If this assertion trips, the adapter's resolve_neighbors() implementation
+        // illegally returned neighbors for a non-existent vertex.
+        if let Some(context) = &self.context
+            && context.active_vertex.is_none()
+        {
+            assert!(!self.has_neighbors);
         }
 
         self.context.take()

@@ -37,6 +37,28 @@ pub(super) trait Erasure: 'static {
         stage: Self::Stage<'a, T>,
         f: impl FnMut(T) -> I + 'a,
     ) -> Self::Stage<'a, I::Item>;
+
+    /// Each row comes with a stage of its neighbors. `f` makes an [`Expansion`] of the row,
+    /// which turns each neighbor into a row.
+    fn expand<'a, T: 'a, X: Expansion<Neighbor: 'a, Row: 'a> + 'a>(
+        stage: Self::Stage<'a, (T, Self::Stage<'a, X::Neighbor>)>,
+        f: impl FnMut(T) -> X + 'a,
+    ) -> Self::Stage<'a, X::Row>;
+}
+
+/// How a row becomes rows, one for each of its neighbors and perhaps one more at the end.
+///
+/// It is given each neighbor in turn rather than the stage of them,
+/// so that the erasure can read that stage as its type requires.
+pub(super) trait Expansion {
+    type Neighbor;
+    type Row;
+
+    /// The row of the next neighbor.
+    fn neighbor(&mut self, neighbor: Self::Neighbor) -> Self::Row;
+
+    /// The row to produce once there are no more neighbors, if there is one.
+    fn end(&mut self) -> Option<Self::Row>;
 }
 
 /// A stage of a query's pipeline, with its type erased by `E`.
@@ -65,6 +87,19 @@ impl<'a, E: Erasure, T: 'a> Erased<'a, E, T> {
         f: impl FnMut(T) -> I + 'a,
     ) -> Erased<'a, E, I::Item> {
         Erased(E::flat_map(self.0, f))
+    }
+}
+
+/// A stage whose rows come with stages of their neighbors.
+impl<'a, E: Erasure, T: 'a, Neighbors: 'a> Erased<'a, E, (T, Neighbors)> {
+    pub(super) fn expand<X: Expansion<Neighbor: 'a, Row: 'a> + 'a>(
+        self,
+        f: impl FnMut(T) -> X + 'a,
+    ) -> Erased<'a, E, X::Row>
+    where
+        E: Erasure<Stage<'a, X::Neighbor> = Neighbors>,
+    {
+        Erased(E::expand(self.0, f))
     }
 }
 
@@ -171,6 +206,47 @@ impl Erasure for BoxedIterators {
         f: impl FnMut(T) -> I + 'a,
     ) -> Self::Stage<'a, I::Item> {
         Box::new(stage.flat_map(f))
+    }
+
+    fn expand<'a, T: 'a, X: Expansion<Neighbor: 'a, Row: 'a> + 'a>(
+        stage: Self::Stage<'a, (T, Self::Stage<'a, X::Neighbor>)>,
+        f: impl FnMut(T) -> X + 'a,
+    ) -> Self::Stage<'a, X::Row> {
+        Box::new(Expanded { rows: stage, f, current: None })
+    }
+}
+
+/// The rows of [`BoxedIterators::expand`].
+struct Expanded<'a, Rows, F, X: Expansion> {
+    rows: Rows,
+    f: F,
+    /// The expansion of the row being expanded, with the neighbors it has yet to be given.
+    current: Option<(X, VertexIterator<'a, X::Neighbor>)>,
+}
+
+impl<'a, T, X, Rows, F> Iterator for Expanded<'a, Rows, F, X>
+where
+    X: Expansion,
+    Rows: Iterator<Item = (T, VertexIterator<'a, X::Neighbor>)>,
+    F: FnMut(T) -> X,
+{
+    type Item = X::Row;
+
+    fn next(&mut self) -> Option<X::Row> {
+        loop {
+            if let Some((expansion, neighbors)) = &mut self.current {
+                if let Some(neighbor) = neighbors.next() {
+                    return Some(expansion.neighbor(neighbor));
+                }
+                let row = expansion.end();
+                self.current = None;
+                if row.is_some() {
+                    return row;
+                }
+            }
+            let (row, neighbors) = self.rows.next()?;
+            self.current = Some(((self.f)(row), neighbors));
+        }
     }
 }
 
