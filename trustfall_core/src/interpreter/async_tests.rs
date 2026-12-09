@@ -257,3 +257,88 @@ fn suspending_adapter_produces_synchronous_results(base: &Path, stem: &str) {
     }));
     assert_eq!(collect(interpret_ir_async(suspending, query, arguments).unwrap()), expected);
 }
+
+mod helpers {
+    use std::{cell::Cell, num::NonZeroUsize, rc::Rc};
+
+    use futures_util::{StreamExt, stream};
+
+    use crate::{
+        interpreter::{
+            ContextStream, DataContext,
+            async_helpers::{
+                resolve_coercion_with, resolve_property_with, try_resolve_neighbors_with,
+            },
+            bypass::tests::{Suspend, collect},
+        },
+        ir::FieldValue,
+    };
+
+    fn contexts(
+        vertices: impl IntoIterator<Item = Option<u64>> + 'static,
+    ) -> ContextStream<'static, u64> {
+        Box::pin(stream::iter(vertices).map(DataContext::new))
+    }
+
+    #[test]
+    fn outcomes_keep_the_order_of_contexts_that_resolve_out_of_order() {
+        let (running, most_running) = (Rc::new(Cell::new(0)), Rc::new(Cell::new(0)));
+        let most = most_running.clone();
+
+        let outcomes = resolve_property_with(
+            contexts([Some(5), Some(1), None, Some(3), Some(0)]),
+            NonZeroUsize::new(2).unwrap(),
+            move |vertex: u64| {
+                let (running, most) = (running.clone(), most.clone());
+                async move {
+                    running.set(running.get() + 1);
+                    most.set(most.get().max(running.get()));
+                    // The larger the vertex, the later it resolves.
+                    Suspend(vertex).await;
+                    running.set(running.get() - 1);
+                    FieldValue::Uint64(vertex * 10)
+                }
+            },
+        );
+
+        let values: Vec<_> = collect(outcomes).into_iter().map(|(_, value)| value).collect();
+        assert_eq!(
+            values,
+            [
+                FieldValue::Uint64(50),
+                FieldValue::Uint64(10),
+                FieldValue::Null,
+                FieldValue::Uint64(30),
+                FieldValue::Uint64(0),
+            ],
+        );
+        assert_eq!(most_running.get(), 2);
+    }
+
+    #[test]
+    fn failed_neighbor_lookup_is_the_only_neighbor() {
+        let outcomes = try_resolve_neighbors_with(
+            contexts([Some(2), Some(0), None]),
+            NonZeroUsize::new(1).unwrap(),
+            |vertex: u64| async move {
+                if vertex == 0 { Err("no neighbors of zero") } else { Ok(1..=vertex) }
+            },
+        );
+
+        let neighbors: Vec<_> =
+            collect(outcomes).into_iter().map(|(_, neighbors)| collect(neighbors)).collect();
+        assert_eq!(neighbors, [vec![Ok(1), Ok(2)], vec![Err("no neighbors of zero")], vec![]]);
+    }
+
+    #[test]
+    fn context_without_a_vertex_is_not_coercible() {
+        let outcomes = resolve_coercion_with(
+            contexts([Some(1), None]),
+            NonZeroUsize::new(1).unwrap(),
+            |_: u64| async { true },
+        );
+
+        let coercions: Vec<_> = collect(outcomes).into_iter().map(|(_, c)| c).collect();
+        assert_eq!(coercions, [true, false]);
+    }
+}
