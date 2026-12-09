@@ -400,3 +400,114 @@ fn failed_neighbor_of_optional_edge_is_not_a_missing_edge() {
         ],
     );
 }
+
+const FOLDED_MULTIPLES: &str = r#"
+{
+    Number(min: 2, max: 3) {
+        value @output
+
+        multiple(max: 4) @fold
+                         @transform(op: "count")
+                         @output(name: "count") {
+            multiples: value @output
+        }
+    }
+}"#;
+
+fn folded_multiples_of_two() -> Result<Row, Fault> {
+    row([
+        ("value", 2.into()),
+        ("count", FieldValue::Uint64(3)),
+        ("multiples", vec![4, 6, 8].into()),
+    ])
+}
+
+#[test]
+fn failed_fold_elements_fail_the_result_with_the_fold_once() {
+    // Both are multiples of 3 only. The fold has failed by the first, and ends there.
+    let faults = [Fault::Neighbor(9, "multiple".into()), Fault::Neighbor(12, "multiple".into())];
+    let [first, _] = faults.clone();
+
+    assert_eq!(results(FOLDED_MULTIPLES, faults), [folded_multiples_of_two(), Err(first)]);
+}
+
+#[test]
+fn failed_outputs_of_fold_elements_fail_the_result_with_the_fold_once() {
+    let faults = [Fault::Property(9, "value".into()), Fault::Property(12, "value".into())];
+    let [first, _] = faults.clone();
+
+    assert_eq!(results(FOLDED_MULTIPLES, faults), [folded_multiples_of_two(), Err(first)]);
+}
+
+#[test]
+fn failure_in_nested_fold_fails_the_result_with_the_outermost_fold() {
+    // The only such multiple of 2 is 4, whose multiples are 4 and 8.
+    // The only one of 3 is 6, whose multiples are 6 and 12.
+    let fault = Fault::Neighbor(8, "multiple".into());
+
+    assert_eq!(
+        results(
+            r#"
+{
+    Number(min: 2, max: 3) {
+        value @output
+
+        multiple(max: 2) @fold {
+            multiple(max: 2) @fold {
+                multiples: value @output
+            }
+        }
+    }
+}"#,
+            [fault.clone()],
+        ),
+        [Err(fault), row([("value", 3.into()), ("multiples", vec![vec![6, 12]].into())])],
+    );
+}
+
+#[test]
+fn fold_discarded_for_its_size_fails_only_if_an_element_needed_to_decide_that_did() {
+    // The multiples of 2 are 4, 6, 8 and 10. Finding the second is enough to tell
+    // that there are too many, so the ones after it are never asked for.
+    let query = r#"
+{
+    Two {
+        value @output
+
+        multiple(max: 5) @fold
+                         @transform(op: "count")
+                         @filter(op: "<=", value: ["$most"])
+    }
+}"#;
+    let arguments = [("most", FieldValue::Int64(1))];
+    let (second, third) =
+        (Fault::Neighbor(6, "multiple".into()), Fault::Neighbor(8, "multiple".into()));
+
+    assert_eq!(results_with_arguments(query, arguments.clone(), [third]), []);
+    assert_eq!(results_with_arguments(query, arguments, [second.clone()]), [Err(second)]);
+}
+
+#[test]
+fn fold_kept_for_its_size_fails_only_if_an_element_needed_to_decide_that_did() {
+    // Finding two multiples of 2, which are 4 and 6, is enough to tell
+    // that there are enough, so the ones after them are never asked for.
+    let query = r#"
+{
+    Two {
+        value @output
+
+        multiple(max: 5) @fold
+                         @transform(op: "count")
+                         @filter(op: ">=", value: ["$least"])
+    }
+}"#;
+    let arguments = [("least", FieldValue::Int64(2))];
+    let (second, third) =
+        (Fault::Neighbor(6, "multiple".into()), Fault::Neighbor(8, "multiple".into()));
+
+    assert_eq!(
+        results_with_arguments(query, arguments.clone(), [third]),
+        [row([("value", 2.into())])],
+    );
+    assert_eq!(results_with_arguments(query, arguments, [second.clone()]), [Err(second)]);
+}
