@@ -5,8 +5,8 @@ use regex::Regex;
 use crate::ir::{Argument, FieldRef, FieldValue, IRQueryComponent, LocalField, Operation, Vid};
 
 use super::{
-    Adapter, ContextIterator, DataContext, TaggedValue,
-    erasure::{Erased, Erasure},
+    DataContext, TaggedValue,
+    erasure::{Contexts, Erased, ErasedAdapter, Erasure},
     execution::{
         QueryCarrier, compute_context_field_with_separate_value,
         compute_fold_specific_field_with_separate_value, compute_local_field_with_separate_value,
@@ -255,21 +255,20 @@ fn attempt_apply_unary_filter<'query, E: Erasure, Vertex: Debug + Clone + 'query
     }
 }
 
-pub(super) fn apply_filter<'query, AdapterT: Adapter<'query>>(
+pub(super) fn apply_filter<'query, AdapterT: ErasedAdapter<'query>>(
     adapter: &AdapterT,
     carrier: &mut QueryCarrier,
     component: &IRQueryComponent,
     current_vid: Vid,
     filter: &Operation<(), &Argument>,
-    iterator: ContextIterator<'query, AdapterT::Vertex>,
-) -> ContextIterator<'query, AdapterT::Vertex> {
+    iterator: Contexts<'query, AdapterT>,
+) -> Contexts<'query, AdapterT> {
     // If the filter operator is unary, we don't need to evaluate any arguments.
     // Short-circuit it here.
-    let iterator: ContextIterator<'query, AdapterT::Vertex> =
-        match attempt_apply_unary_filter(filter, Erased::from(iterator)) {
-            Ok(output) => return output.into(),
-            Err(iterator) => iterator.into(),
-        };
+    let iterator = match attempt_apply_unary_filter(filter, iterator) {
+        Ok(output) => return output,
+        Err(iterator) => iterator,
+    };
 
     // TODO: implement more efficient filtering with:
     //       - type awareness: we know the type of the field being filtered,
@@ -283,8 +282,7 @@ pub(super) fn apply_filter<'query, AdapterT: Adapter<'query>>(
             let query_arguments =
                 &carrier.query.as_ref().expect("query was not returned").arguments;
             let right_value = query_arguments[var.variable_name.as_ref()].to_owned();
-            apply_filter_with_static_argument_value(filter, right_value, Erased::from(iterator))
-                .into()
+            apply_filter_with_static_argument_value(filter, right_value, iterator)
         }
         Some(Argument::Tag(FieldRef::ContextField(context_field))) => {
             // TODO: Benchmark if it would be faster to duplicate the filtering code to special-case
@@ -298,17 +296,15 @@ pub(super) fn apply_filter<'query, AdapterT: Adapter<'query>>(
                     field_name: context_field.field_name.clone(),
                     field_type: context_field.field_type.clone(),
                 };
-                Box::new(
-                    compute_local_field_with_separate_value(
-                        adapter,
-                        carrier,
-                        component,
-                        current_vid,
-                        &local_equivalent_field,
-                        iterator,
-                    )
-                    .map(|(ctx, value)| (ctx, TaggedValue::Some(value))),
+                compute_local_field_with_separate_value(
+                    adapter,
+                    carrier,
+                    component,
+                    current_vid,
+                    &local_equivalent_field,
+                    iterator,
                 )
+                .map(|(ctx, value)| (ctx, TaggedValue::Some(value)))
             } else {
                 compute_context_field_with_separate_value(
                     adapter,
@@ -318,8 +314,7 @@ pub(super) fn apply_filter<'query, AdapterT: Adapter<'query>>(
                     iterator,
                 )
             };
-            apply_filter_with_tagged_argument_value(filter, Erased::from(argument_value_iterator))
-                .into()
+            apply_filter_with_tagged_argument_value(filter, argument_value_iterator)
         }
         Some(Argument::Tag(field_ref @ FieldRef::FoldSpecificField(fold_field))) => {
             let argument_value_iterator = if component.folds.contains_key(&fold_field.fold_eid) {
@@ -332,13 +327,12 @@ pub(super) fn apply_filter<'query, AdapterT: Adapter<'query>>(
                 // This value represents an imported tag value from an outer component.
                 // Grab its value from the context itself.
                 let cloned_ref = field_ref.clone();
-                Box::new(iterator.map(move |ctx| {
+                iterator.map(move |ctx| {
                     let right_value = ctx.imported_tags[&cloned_ref].clone();
                     (ctx, right_value)
-                }))
+                })
             };
-            apply_filter_with_tagged_argument_value(filter, Erased::from(argument_value_iterator))
-                .into()
+            apply_filter_with_tagged_argument_value(filter, argument_value_iterator)
         }
         None => unreachable!(
             "no argument present for filter, but not handled in unary filters fn: {filter:?}"
