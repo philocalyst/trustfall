@@ -14,7 +14,7 @@ use crate::{
 };
 
 #[cfg(feature = "async")]
-use super::async_adapter::{Async, FallibleAsyncAdapter, VertexStream};
+use super::async_adapter::{Async, AsyncAdapter, FallibleAsyncAdapter, VertexStream};
 use super::{
     Adapter, AsVertex, DataContext, FallibleAdapter, InterpretedQuery, ResolveEdgeInfo,
     ResolveInfo, TaggedValue, ValueOrVec,
@@ -55,10 +55,27 @@ pub fn try_interpret_ir<'query, AdapterT: FallibleAdapter<'query> + 'query>(
     Ok(interpret_ir_erased(Arc::new(Fallible(adapter)), indexed_query, arguments)?.0)
 }
 
-/// Like [`try_interpret_ir`], for an adapter whose resolvers produce streams.
+/// Like [`interpret_ir`], for an adapter whose resolvers produce streams.
 ///
 /// The results are a stream as well. Nothing is resolved except while that stream is polled,
 /// apart from the starting vertices' resolver being called, which happens here.
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+#[allow(clippy::type_complexity)]
+pub fn interpret_ir_async<'query, AdapterT: AsyncAdapter<'query> + 'query>(
+    adapter: Arc<AdapterT>,
+    indexed_query: Arc<IndexedQuery>,
+    arguments: Arc<BTreeMap<Arc<str>, FieldValue>>,
+) -> Result<VertexStream<'query, BTreeMap<Arc<str>, FieldValue>>, QueryArgumentsError> {
+    let results = try_interpret_ir_async(adapter, indexed_query, arguments)?;
+    Ok(Box::pin(futures_util::StreamExt::map(results, |row| {
+        let Ok(row) = row;
+        row
+    })))
+}
+
+/// Like [`interpret_ir_async`], for an adapter that can fail.
+///
 /// Each item is a result of the query, or the error that the adapter reported in its place.
 /// See [`FallibleAdapter`] for which results an error takes the place of.
 #[cfg(feature = "async")]

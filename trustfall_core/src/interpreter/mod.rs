@@ -30,7 +30,9 @@ pub mod trace;
 
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-pub use async_adapter::{ContextOutcomeStream, ContextStream, FallibleAsyncAdapter, VertexStream};
+pub use async_adapter::{
+    AsyncAdapter, ContextOutcomeStream, ContextStream, FallibleAsyncAdapter, VertexStream,
+};
 pub use hints::{
     CandidateValue, DynamicallyResolvedValue, EdgeInfo, NeighborInfo, QueryInfo, Range,
     RequiredProperty, ResolveEdgeInfo, ResolveInfo, VertexInfo,

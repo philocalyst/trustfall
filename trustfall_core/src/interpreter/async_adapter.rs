@@ -1,6 +1,7 @@
 //! Adapters whose resolvers produce [`Stream`]s, for data sources that are awaited.
 
 use std::{
+    convert::Infallible,
     fmt::Debug,
     future::{self, Future, poll_fn},
     marker::PhantomData,
@@ -38,16 +39,66 @@ pub type ContextStream<'vertex, VertexT> = VertexStream<'vertex, DataContext<Ver
 pub type ContextOutcomeStream<'vertex, VertexT, OutcomeT> =
     VertexStream<'vertex, (DataContext<VertexT>, OutcomeT)>;
 
-/// A [`FallibleAdapter`] whose resolvers produce streams, and so may wait for their data.
+/// An [`Adapter`] whose resolvers produce streams, and so may wait for their data.
 ///
-/// Each method has the contract of the [`FallibleAdapter`] method with the same name, with every
+/// Each method has the contract of the [`Adapter`] method with the same name, with every
 /// iterator replaced by a [`Stream`]. In particular, the outcomes of a resolver are still
 /// in the order of its contexts, however the work of resolving them is scheduled.
 ///
 /// The streams need no particular async runtime, and are not required to be `Send`.
 /// A query's results are in turn a stream that is not `Send`, to be polled on one thread.
 ///
-/// [`FallibleAdapter`]: super::FallibleAdapter
+/// Use [`FallibleAsyncAdapter`] for a data source that can fail, as awaited ones tend to.
+///
+/// [`Adapter`]: super::Adapter
+pub trait AsyncAdapter<'vertex> {
+    /// The type of vertices in the dataset this adapter queries.
+    /// See [`Adapter::Vertex`](super::Adapter::Vertex).
+    type Vertex: Clone + Debug + 'vertex;
+
+    /// Like [`Adapter::resolve_starting_vertices`](super::Adapter::resolve_starting_vertices).
+    fn resolve_starting_vertices(
+        &self,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveInfo,
+    ) -> VertexStream<'vertex, Self::Vertex>;
+
+    /// Like [`Adapter::resolve_property`](super::Adapter::resolve_property).
+    fn resolve_property<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextStream<'vertex, V>,
+        type_name: &Arc<str>,
+        property_name: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeStream<'vertex, V, FieldValue>;
+
+    /// Like [`Adapter::resolve_neighbors`](super::Adapter::resolve_neighbors).
+    fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextStream<'vertex, V>,
+        type_name: &Arc<str>,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveEdgeInfo,
+    ) -> ContextOutcomeStream<'vertex, V, VertexStream<'vertex, Self::Vertex>>;
+
+    /// Like [`Adapter::resolve_coercion`](super::Adapter::resolve_coercion).
+    fn resolve_coercion<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextStream<'vertex, V>,
+        type_name: &Arc<str>,
+        coerce_to_type: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeStream<'vertex, V, bool>;
+}
+
+/// An [`AsyncAdapter`] whose resolvers can fail.
+///
+/// This is to [`AsyncAdapter`] what [`FallibleAdapter`](super::FallibleAdapter) is to
+/// [`Adapter`](super::Adapter): each method reports a failure in place of the item it could not
+/// produce, and a failure has the effect on the query that is described there.
+/// Every [`AsyncAdapter`] is a [`FallibleAsyncAdapter`] that never fails.
 pub trait FallibleAsyncAdapter<'vertex> {
     /// The type of vertices in the dataset this adapter queries.
     /// See [`Adapter::Vertex`](super::Adapter::Vertex).
@@ -57,7 +108,8 @@ pub trait FallibleAsyncAdapter<'vertex> {
     /// See [`FallibleAdapter::Error`](super::FallibleAdapter::Error).
     type Error: Debug + 'static;
 
-    /// Like `FallibleAdapter::resolve_starting_vertices`, with streams in place of iterators.
+    /// Like [`AsyncAdapter::resolve_starting_vertices`], yielding an `Err` for each vertex
+    /// that could not be produced.
     fn resolve_starting_vertices(
         &self,
         edge_name: &Arc<str>,
@@ -65,7 +117,8 @@ pub trait FallibleAsyncAdapter<'vertex> {
         resolve_info: &ResolveInfo,
     ) -> VertexStream<'vertex, Result<Self::Vertex, Self::Error>>;
 
-    /// Like `FallibleAdapter::resolve_property`, with streams in place of iterators.
+    /// Like [`AsyncAdapter::resolve_property`], with an `Err` as the outcome of each context
+    /// whose property value could not be resolved.
     fn resolve_property<V: AsVertex<Self::Vertex> + 'vertex>(
         &self,
         contexts: ContextStream<'vertex, V>,
@@ -74,7 +127,8 @@ pub trait FallibleAsyncAdapter<'vertex> {
         resolve_info: &ResolveInfo,
     ) -> ContextOutcomeStream<'vertex, V, Result<FieldValue, Self::Error>>;
 
-    /// Like `FallibleAdapter::resolve_neighbors`, with streams in place of iterators.
+    /// Like [`AsyncAdapter::resolve_neighbors`], with each context's stream of neighbors
+    /// yielding an `Err` for each neighbor that could not be produced.
     #[allow(clippy::type_complexity)]
     fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'vertex>(
         &self,
@@ -85,7 +139,8 @@ pub trait FallibleAsyncAdapter<'vertex> {
         resolve_info: &ResolveEdgeInfo,
     ) -> ContextOutcomeStream<'vertex, V, VertexStream<'vertex, Result<Self::Vertex, Self::Error>>>;
 
-    /// Like `FallibleAdapter::resolve_coercion`, with streams in place of iterators.
+    /// Like [`AsyncAdapter::resolve_coercion`], with an `Err` as the outcome of each context
+    /// whose vertex could not be checked.
     fn resolve_coercion<V: AsVertex<Self::Vertex> + 'vertex>(
         &self,
         contexts: ContextStream<'vertex, V>,
@@ -93,6 +148,75 @@ pub trait FallibleAsyncAdapter<'vertex> {
         coerce_to_type: &Arc<str>,
         resolve_info: &ResolveInfo,
     ) -> ContextOutcomeStream<'vertex, V, Result<bool, Self::Error>>;
+}
+
+impl<'vertex, T: AsyncAdapter<'vertex>> FallibleAsyncAdapter<'vertex> for T {
+    type Vertex = T::Vertex;
+
+    type Error = Infallible;
+
+    fn resolve_starting_vertices(
+        &self,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveInfo,
+    ) -> VertexStream<'vertex, Result<Self::Vertex, Self::Error>> {
+        Box::pin(
+            AsyncAdapter::resolve_starting_vertices(self, edge_name, parameters, resolve_info)
+                .map(Ok),
+        )
+    }
+
+    fn resolve_property<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextStream<'vertex, V>,
+        type_name: &Arc<str>,
+        property_name: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeStream<'vertex, V, Result<FieldValue, Self::Error>> {
+        Box::pin(
+            AsyncAdapter::resolve_property(self, contexts, type_name, property_name, resolve_info)
+                .map(|(context, value)| (context, Ok(value))),
+        )
+    }
+
+    fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextStream<'vertex, V>,
+        type_name: &Arc<str>,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveEdgeInfo,
+    ) -> ContextOutcomeStream<'vertex, V, VertexStream<'vertex, Result<Self::Vertex, Self::Error>>>
+    {
+        Box::pin(
+            AsyncAdapter::resolve_neighbors(
+                self,
+                contexts,
+                type_name,
+                edge_name,
+                parameters,
+                resolve_info,
+            )
+            .map(|(context, neighbors)| {
+                let neighbors: VertexStream<'vertex, _> = Box::pin(neighbors.map(Ok));
+                (context, neighbors)
+            }),
+        )
+    }
+
+    fn resolve_coercion<V: AsVertex<Self::Vertex> + 'vertex>(
+        &self,
+        contexts: ContextStream<'vertex, V>,
+        type_name: &Arc<str>,
+        coerce_to_type: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeStream<'vertex, V, Result<bool, Self::Error>> {
+        Box::pin(
+            AsyncAdapter::resolve_coercion(self, contexts, type_name, coerce_to_type, resolve_info)
+                .map(|(context, can_coerce)| (context, Ok(can_coerce))),
+        )
+    }
 }
 
 type Rows<'a, T, E> = VertexStream<'a, Result<T, E>>;

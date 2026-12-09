@@ -6,7 +6,7 @@
 // The test adapters share their state through `Rc`, as the interpreter allows.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use std::{cell::Cell, iter, path::Path, rc::Rc, sync::Arc};
+use std::{cell::Cell, convert::Infallible, iter, path::Path, rc::Rc, sync::Arc};
 
 use futures_util::{StreamExt, stream};
 use itertools::iproduct;
@@ -14,13 +14,14 @@ use trustfall_filetests_macros::parameterize;
 
 use crate::{
     interpreter::{
-        AsVertex, ContextIterator, ContextOutcomeStream, ContextStream, FallibleAdapter,
-        FallibleAsyncAdapter, ResolveEdgeInfo, ResolveInfo, VertexStream,
+        AsVertex, AsyncAdapter, ContextIterator, ContextOutcomeStream, ContextStream,
+        FallibleAdapter, FallibleAsyncAdapter, ResolveEdgeInfo, ResolveInfo, VertexStream,
         bypass::tests::{Suspend, collect},
-        execution::{try_interpret_ir, try_interpret_ir_async},
+        execution::{interpret_ir, interpret_ir_async, try_interpret_ir, try_interpret_ir_async},
         fallible_tests::{Arguments, Fault, FaultyAdapter, Row, corpus_query, fails},
     },
     ir::{EdgeParameters, FieldValue, IndexedQuery},
+    numbers_interpreter::NumbersAdapter,
 };
 
 /// A source of delays that differ from one use to the next, so that work started
@@ -164,6 +165,61 @@ pub(super) fn suspending_results(
     collect(try_interpret_ir_async(suspending, query.clone(), arguments.clone()).unwrap())
 }
 
+/// An adapter that never fails, as an [`AsyncAdapter`].
+struct Unfailing<A>(A);
+
+impl<'a, A: FallibleAsyncAdapter<'a, Error = Infallible>> AsyncAdapter<'a> for Unfailing<A> {
+    type Vertex = A::Vertex;
+
+    fn resolve_starting_vertices(
+        &self,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveInfo,
+    ) -> VertexStream<'a, Self::Vertex> {
+        let vertices = self.0.resolve_starting_vertices(edge_name, parameters, resolve_info);
+        Box::pin(vertices.map(|Ok(vertex)| vertex))
+    }
+
+    fn resolve_property<V: AsVertex<Self::Vertex> + 'a>(
+        &self,
+        contexts: ContextStream<'a, V>,
+        type_name: &Arc<str>,
+        property_name: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeStream<'a, V, FieldValue> {
+        let outcomes = self.0.resolve_property(contexts, type_name, property_name, resolve_info);
+        Box::pin(outcomes.map(|(context, Ok(value))| (context, value)))
+    }
+
+    fn resolve_neighbors<V: AsVertex<Self::Vertex> + 'a>(
+        &self,
+        contexts: ContextStream<'a, V>,
+        type_name: &Arc<str>,
+        edge_name: &Arc<str>,
+        parameters: &EdgeParameters,
+        resolve_info: &ResolveEdgeInfo,
+    ) -> ContextOutcomeStream<'a, V, VertexStream<'a, Self::Vertex>> {
+        let outcomes =
+            self.0.resolve_neighbors(contexts, type_name, edge_name, parameters, resolve_info);
+        Box::pin(outcomes.map(|(context, neighbors)| {
+            let neighbors: VertexStream<'a, _> = Box::pin(neighbors.map(|Ok(vertex)| vertex));
+            (context, neighbors)
+        }))
+    }
+
+    fn resolve_coercion<V: AsVertex<Self::Vertex> + 'a>(
+        &self,
+        contexts: ContextStream<'a, V>,
+        type_name: &Arc<str>,
+        coerce_to_type: &Arc<str>,
+        resolve_info: &ResolveInfo,
+    ) -> ContextOutcomeStream<'a, V, bool> {
+        let outcomes = self.0.resolve_coercion(contexts, type_name, coerce_to_type, resolve_info);
+        Box::pin(outcomes.map(|(context, Ok(can_coerce))| (context, can_coerce)))
+    }
+}
+
 /// For every test query, with and without failures: whenever its streams suspend, and however
 /// many contexts its resolvers work on at once, the results are those of the synchronous run.
 ///
@@ -188,4 +244,16 @@ fn suspending_adapter_produces_synchronous_results(base: &Path, stem: &str) {
         let results = try_interpret_ir_async(suspending, query.clone(), arguments.clone()).unwrap();
         assert_eq!(collect(results), expected);
     }
+
+    // An `AsyncAdapter` runs as a `FallibleAsyncAdapter` that never fails.
+    let expected: Vec<_> =
+        interpret_ir(Arc::new(NumbersAdapter::new()), query.clone(), arguments.clone())
+            .unwrap()
+            .collect();
+    let suspending = Arc::new(Unfailing(OneAtATime {
+        inner: Rc::new(NumbersAdapter::new()),
+        delays: Delays(Rc::new(Cell::new(0))),
+        concurrency: 3,
+    }));
+    assert_eq!(collect(interpret_ir_async(suspending, query, arguments).unwrap()), expected);
 }
