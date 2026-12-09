@@ -558,3 +558,41 @@ fn failed_later_neighbor_in_recursion_follows_its_siblings() {
         [row([("value", 4.into())]), row([("value", 1.into())]), Err(fault)],
     );
 }
+
+#[test]
+fn vertex_that_fails_to_coerce_in_recursion_is_kept_but_not_recursed_from() {
+    // Recursing from a divisor of 12 first requires coercing it to `Composite`.
+    // Of its divisors, 4 and 6 are composite, and have divisors of their own.
+    let fault = Fault::Coercion(4, "Composite".into());
+    let divisor = |value: i64| row([("base", 12.into()), ("value", value.into())]);
+
+    assert_eq!(
+        results(
+            r#"
+{
+    Number(min: 12, max: 12) {
+        ... on Composite {
+            base: value @output
+
+            divisor @recurse(depth: 2) {
+                value @output
+            }
+        }
+    }
+}"#,
+            [fault.clone()],
+        ),
+        [
+            divisor(12),
+            divisor(1),
+            divisor(2),
+            divisor(3),
+            divisor(4),
+            Err(fault),
+            divisor(6),
+            divisor(1),
+            divisor(2),
+            divisor(3),
+        ],
+    );
+}

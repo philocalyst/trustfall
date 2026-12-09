@@ -214,11 +214,23 @@ pub(super) fn property_row<Context, Value, E>(
     Ok((context, value?))
 }
 
-/// What a coercion that could not be resolved means for its row: the row fails.
+/// What a coercion that could not be resolved means for its row.
 pub(super) fn coercion_rows<Context, E>(
     outcome: Result<(Context, Result<bool, E>), E>,
 ) -> impl Iterator<Item = Result<(Context, bool), E>> {
-    iter::once(property_row(outcome))
+    let (first, second) = match outcome {
+        Ok((context, Ok(can_coerce))) => (Ok((context, can_coerce)), None),
+        // A vertex is only treated as the type it was to be coerced to once it is known
+        // to be of that type, which this one is not. Whatever would be done with a vertex
+        // that is not of that type is therefore done with it, and the error follows.
+        //
+        // This matters in `@recurse`, where such a vertex remains a result of the query,
+        // one that just isn't recursed from. So do the vertices that led to it,
+        // whose results are carried within its context until the recursion is over.
+        Ok((context, Err(error))) => (Ok((context, false)), Some(Err(error))),
+        Err(error) => (Err(error), None),
+    };
+    iter::once(first).chain(second)
 }
 
 #[cfg(test)]
