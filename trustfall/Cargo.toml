@@ -13,6 +13,11 @@ authors.workspace = true
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
+all-features = true
+
+[features]
+# Adapters for data sources that are awaited: `AsyncAdapter` and `FallibleAsyncAdapter`.
+async = ["trustfall_core/async"]
 
 [dependencies]
 anyhow = { workspace = true }
