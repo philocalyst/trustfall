@@ -225,7 +225,7 @@ impl<'a> FallibleAdapter<'a> for FaultyAdapter {
     }
 }
 
-type Arguments = Arc<BTreeMap<Arc<str>, FieldValue>>;
+pub(super) type Arguments = Arc<BTreeMap<Arc<str>, FieldValue>>;
 
 fn run(
     adapter: FaultyAdapter,
@@ -243,7 +243,8 @@ fn row<const N: usize>(fields: [(&str, FieldValue); N]) -> Result<Row, Fault> {
     Ok(fields.into_iter().map(|(name, value)| (name.into(), value)).collect())
 }
 
-/// Runs the query with the given failures, both lazily and eagerly, which must not differ.
+/// Runs the query with the given failures, lazily, eagerly, and with the `async` feature
+/// on streams that suspend. None of these may differ.
 fn results_with_arguments<const N: usize>(
     query: &str,
     arguments: [(&str, FieldValue); N],
@@ -260,6 +261,8 @@ fn results_with_arguments<const N: usize>(
     let lazy = run(adapter(), &query, &arguments);
     let eager = run(FaultyAdapter { eager: true, ..adapter() }, &query, &arguments);
     assert_eq!(lazy, eager);
+    #[cfg(feature = "async")]
+    assert_eq!(super::async_tests::suspending_results(adapter(), &query, &arguments), lazy);
     lazy
 }
 

@@ -12,6 +12,8 @@ use self::error::QueryArgumentsError;
 
 #[cfg(feature = "async")]
 mod async_adapter;
+#[cfg(all(test, feature = "async"))]
+mod async_tests;
 pub mod basic_adapter;
 mod bypass;
 mod erasure;
