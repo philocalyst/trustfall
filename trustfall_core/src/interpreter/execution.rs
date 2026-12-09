@@ -14,10 +14,11 @@ use crate::{
 };
 
 use super::{
-    Adapter, AsVertex, DataContext, InterpretedQuery, ResolveEdgeInfo, ResolveInfo, TaggedValue,
-    ValueOrVec,
+    Adapter, AsVertex, DataContext, FallibleAdapter, InterpretedQuery, ResolveEdgeInfo,
+    ResolveInfo, TaggedValue, ValueOrVec,
     erasure::{ContextOutcomes, Contexts, Erased, ErasedAdapter, Erasure, Expansion},
     error::QueryArgumentsError,
+    fallible::Fallible,
     filtering::apply_filter,
 };
 
@@ -34,6 +35,22 @@ pub fn interpret_ir<'query, AdapterT: Adapter<'query> + 'query>(
 ) -> Result<Box<dyn Iterator<Item = BTreeMap<Arc<str>, FieldValue>> + 'query>, QueryArgumentsError>
 {
     Ok(interpret_ir_erased(adapter, indexed_query, arguments)?.into())
+}
+
+/// Like [`interpret_ir`], for an adapter that can fail.
+///
+/// Each item is a result of the query, or the error that the adapter reported in its place.
+/// See [`FallibleAdapter`] for which results an error takes the place of.
+#[allow(clippy::type_complexity)]
+pub fn try_interpret_ir<'query, AdapterT: FallibleAdapter<'query> + 'query>(
+    adapter: Arc<AdapterT>,
+    indexed_query: Arc<IndexedQuery>,
+    arguments: Arc<BTreeMap<Arc<str>, FieldValue>>,
+) -> Result<
+    Box<dyn Iterator<Item = Result<BTreeMap<Arc<str>, FieldValue>, AdapterT::Error>> + 'query>,
+    QueryArgumentsError,
+> {
+    Ok(interpret_ir_erased(Arc::new(Fallible(adapter)), indexed_query, arguments)?.0)
 }
 
 #[allow(clippy::type_complexity)]
@@ -951,6 +968,13 @@ impl<Vertex: Clone + Debug> Expansion for EdgeExpander<Vertex> {
         self.context.split_and_move_to_vertex(Some(neighbor))
     }
 
+    fn failed_neighbor(&mut self) -> Option<DataContext<Vertex>> {
+        // A neighbor that failed is a neighbor nonetheless. The row it would have
+        // produced fails, and an `@optional` edge leading to it is not a missing edge.
+        self.has_neighbors = true;
+        None
+    }
+
     fn end(&mut self) -> Option<DataContext<Vertex>> {
         // If there's no current vertex, there couldn't possibly be neighbors.
         // If this assertion trips, the adapter's resolve_neighbors() implementation illegally
@@ -1215,6 +1239,11 @@ impl<Vertex: Clone + Debug> Expansion for RecursiveEdgeExpander<Vertex> {
             // as the starting point for constructing a new context.
             self.neighbor_base.as_ref().unwrap().split_and_move_to_vertex(Some(neighbor))
         }
+    }
+
+    fn failed_neighbor(&mut self) -> Option<DataContext<Vertex>> {
+        // A neighbor that failed fails the row it would have produced.
+        None
     }
 
     fn end(&mut self) -> Option<DataContext<Vertex>> {

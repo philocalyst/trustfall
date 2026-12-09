@@ -100,6 +100,10 @@ pub(super) trait Expansion {
     /// The row of the next neighbor.
     fn neighbor(&mut self, neighbor: Self::Neighbor) -> Self::Row;
 
+    /// Takes the place of [`Expansion::neighbor`] for a neighbor that failed, whose failure
+    /// is a row of its own. Returns a row to produce ahead of that one, if there is one.
+    fn failed_neighbor(&mut self) -> Option<Self::Row>;
+
     /// The row to produce once there are no more neighbors, if there is one.
     fn end(&mut self) -> Option<Self::Row>;
 }

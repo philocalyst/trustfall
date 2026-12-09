@@ -11,9 +11,13 @@ use crate::{
 use self::error::QueryArgumentsError;
 
 pub mod basic_adapter;
+mod bypass;
 mod erasure;
 pub mod error;
 pub mod execution;
+mod fallible;
+#[cfg(test)]
+mod fallible_tests;
 mod filtering;
 pub mod helpers;
 mod hints;
@@ -763,6 +767,19 @@ pub trait Adapter<'vertex> {
 ///
 /// There is no separate way to report that an edge could not be looked up at all.
 /// Its neighbors are then an iterator of that one `Err`.
+///
+/// # What a failure does to a query
+///
+/// A query run with [`try_interpret_ir`](self::execution::try_interpret_ir) produces
+/// a `Result` for each of its results. An error reported by the adapter takes the place of
+/// the results that needed the item it could not produce. All other results are produced
+/// as if nothing had failed, in the same order, and the adapter is never asked
+/// to resolve anything further for a result that has failed.
+///
+/// An error within a `@fold` takes the place of the result that the fold is part of,
+/// rather than leaving an element out of a fold that would then look complete.
+///
+/// Whether to stop at the first error, skip it, or report it is up to the code running the query.
 pub trait FallibleAdapter<'vertex> {
     /// The type of vertices in the dataset this adapter queries. See [`Adapter::Vertex`].
     type Vertex: Clone + Debug + 'vertex;
