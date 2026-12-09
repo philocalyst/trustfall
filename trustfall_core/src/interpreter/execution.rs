@@ -13,6 +13,8 @@ use crate::{
     util::BTreeMapTryInsertExt,
 };
 
+#[cfg(feature = "async")]
+use super::async_adapter::{Async, FallibleAsyncAdapter, VertexStream};
 use super::{
     Adapter, AsVertex, DataContext, FallibleAdapter, InterpretedQuery, ResolveEdgeInfo,
     ResolveInfo, TaggedValue, ValueOrVec,
@@ -51,6 +53,26 @@ pub fn try_interpret_ir<'query, AdapterT: FallibleAdapter<'query> + 'query>(
     QueryArgumentsError,
 > {
     Ok(interpret_ir_erased(Arc::new(Fallible(adapter)), indexed_query, arguments)?.0)
+}
+
+/// Like [`try_interpret_ir`], for an adapter whose resolvers produce streams.
+///
+/// The results are a stream as well. Nothing is resolved except while that stream is polled,
+/// apart from the starting vertices' resolver being called, which happens here.
+/// Each item is a result of the query, or the error that the adapter reported in its place.
+/// See [`FallibleAdapter`] for which results an error takes the place of.
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+#[allow(clippy::type_complexity)]
+pub fn try_interpret_ir_async<'query, AdapterT: FallibleAsyncAdapter<'query> + 'query>(
+    adapter: Arc<AdapterT>,
+    indexed_query: Arc<IndexedQuery>,
+    arguments: Arc<BTreeMap<Arc<str>, FieldValue>>,
+) -> Result<
+    VertexStream<'query, Result<BTreeMap<Arc<str>, FieldValue>, AdapterT::Error>>,
+    QueryArgumentsError,
+> {
+    Ok(interpret_ir_erased(Arc::new(Async(adapter)), indexed_query, arguments)?.0)
 }
 
 #[allow(clippy::type_complexity)]

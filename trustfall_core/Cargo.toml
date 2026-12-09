@@ -11,11 +11,14 @@ authors.workspace = true
 
 [package.metadata.docs.rs]
 rustdoc-args = ["--cfg", "docsrs"]
+all-features = true
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
 default = []
+# Adapters for data sources that are awaited: `AsyncAdapter` and `FallibleAsyncAdapter`.
+async = []
 __private = []
 
 [lib]

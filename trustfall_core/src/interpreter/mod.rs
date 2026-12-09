@@ -10,6 +10,8 @@ use crate::{
 
 use self::error::QueryArgumentsError;
 
+#[cfg(feature = "async")]
+mod async_adapter;
 pub mod basic_adapter;
 mod bypass;
 mod erasure;
@@ -24,6 +26,9 @@ mod hints;
 pub mod replay;
 pub mod trace;
 
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub use async_adapter::{ContextOutcomeStream, ContextStream, FallibleAsyncAdapter, VertexStream};
 pub use hints::{
     CandidateValue, DynamicallyResolvedValue, EdgeInfo, NeighborInfo, QueryInfo, Range,
     RequiredProperty, ResolveEdgeInfo, ResolveInfo, VertexInfo,

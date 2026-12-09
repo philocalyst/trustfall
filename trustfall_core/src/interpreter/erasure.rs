@@ -1,8 +1,8 @@
 //! The types of the pipeline that a query is executed as.
 //!
-//! A query becomes a pipeline of iterator adaptors, one stage built on top of another.
-//! The concrete type of that pipeline depends on the query, so each stage is converted
-//! to a single type before the next one is built: its type is erased.
+//! A query becomes a pipeline of iterator adaptors or stream combinators, one stage built on
+//! top of another. The concrete type of that pipeline depends on the query, so each stage is
+//! converted to a single type before the next one is built: its type is erased.
 //!
 //! The interpreter is generic over which type that is, and over the combinators that build one
 //! stage from another. That choice is an [`Erasure`], and it is made by the kind of adapter
