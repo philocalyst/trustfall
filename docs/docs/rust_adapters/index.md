@@ -9,6 +9,7 @@ Which trait to implement depends on two things about the data source.
 | The data source | cannot fail | can fail |
 | --- | --- | --- |
 | is read directly | `BasicAdapter` or `Adapter` | `FallibleAdapter` |
+| is awaited | `AsyncBasicAdapter` or `AsyncAdapter` | `FallibleAsyncAdapter` |
 
 Choose by what the data source is, not by what might be convenient later. An adapter over data
 that is already in memory has no errors to report, and `BasicAdapter` lets it be written without
@@ -84,3 +85,38 @@ What to do about an error is up to the code running the query. To stop at the fi
 stop iterating, for instance with `?` on each item. To skip errors, ignore them and continue.
 Because results are produced lazily, an error that comes after the results a caller takes is
 never run into.
+
+## Adapters for data sources that are awaited
+
+An adapter whose data source is used through `async` functions implements `AsyncAdapter`,
+or `FallibleAsyncAdapter` if it can fail, as most such sources can. Both are behind
+the `async` feature:
+
+```toml
+trustfall = { version = "0.8", features = ["async"] }
+```
+
+They are `Adapter` and `FallibleAdapter` with each iterator replaced by a `Stream`.
+Everything said about failures above holds for `FallibleAsyncAdapter` too. Queries are run with
+`execute_query_async` and `try_execute_query_async`, which return the results as a stream.
+
+A resolver is given a stream of contexts and returns a stream of their outcomes. That makes
+it the resolver's decision how many requests to have in flight at once, with one rule:
+the outcomes are in the order of the contexts, whichever request finishes first.
+The helpers in `provider::async_helpers` take a function from a vertex to a future and
+the number of those futures to run at once, and keep to that rule:
+
+```rust
+try_resolve_neighbors_with(contexts, CONCURRENT_REQUESTS, move |story: Story| {
+    let client = client.clone();
+    async move { client.fetch_comments(&story.id).await }
+})
+```
+
+There is no default for that number. The right one depends on what the data source tolerates.
+
+Trustfall does not start tasks or need a particular async runtime. It also does not require
+anything to be `Send`, so that vertices and adapters may hold `Rc`s. The stream of results
+is therefore not `Send` either: poll it on the thread that created it, for example from
+a single-threaded runtime or a `LocalSet`, and send the results elsewhere if they are needed
+on other threads.
