@@ -35,6 +35,8 @@ smallvec = { version = "1.16.4", features = ["serde"] }
 regex = { workspace = true }
 thiserror = { workspace = true }
 itertools = { workspace = true }
+futures-core = { workspace = true }
+futures-util = { workspace = true }
 
 [dev-dependencies]
 ron = { workspace = true }

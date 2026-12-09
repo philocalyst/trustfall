@@ -1,7 +1,17 @@
 //! Executes a [`FallibleAdapter`]: one whose resolvers can report that they failed.
 
-use std::{iter, marker::PhantomData, ops::Deref, sync::Arc};
+use std::{
+    future::{Future, poll_fn},
+    iter,
+    marker::PhantomData,
+    ops::Deref,
+    pin::{Pin, pin},
+    sync::Arc,
+    task::{Context, Poll, Waker},
+};
 
+use futures_core::Stream;
+use futures_util::stream;
 use itertools::Either;
 
 use crate::ir::{EdgeParameters, FieldValue};
@@ -14,7 +24,30 @@ use super::{
 
 type Rows<'a, T, E> = Box<dyn Iterator<Item = Result<T, E>> + 'a>;
 
+/// The output of a future that does not suspend.
+fn now<F: Future>(future: F) -> F::Output {
+    match pin!(future).poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(output) => output,
+        // Nothing would ever wake the future, so waiting for it would be waiting forever.
+        Poll::Pending => unreachable!("a future suspended in a query that only uses iterators"),
+    }
+}
+
+/// Iterates over a stream that does not suspend.
+struct ReadyIterator<S>(S);
+
+impl<S: Stream + Unpin> Iterator for ReadyIterator<S> {
+    type Item = S::Item;
+
+    fn next(&mut self) -> Option<S::Item> {
+        now(poll_fn(|cx| Pin::new(&mut self.0).poll_next(cx)))
+    }
+}
+
 /// Erases every stage to a boxed iterator of rows, each of which may have failed with an `E`.
+///
+/// The failed rows are taken around resolvers and expansions by streams, which the iterators
+/// on either side are made into. Nothing suspends, since the adapter supplies only iterators.
 pub(super) struct FallibleBoxedIterators<E>(PhantomData<fn() -> E>);
 
 impl<E: 'static> Erasure for FallibleBoxedIterators<E> {
@@ -54,7 +87,8 @@ impl<E: 'static> Erasure for FallibleBoxedIterators<E> {
         stage: Self::Stage<'a, (T, Self::Stage<'a, X::Neighbor>)>,
         f: impl FnMut(T) -> X + 'a,
     ) -> Self::Stage<'a, X::Row> {
-        Box::new(expand(stage, f))
+        let rows = stage.map(|row| row.map(|(row, neighbors)| (row, stream::iter(neighbors))));
+        Box::new(ReadyIterator(expand(stream::iter(rows), f)))
     }
 
     type Later<'a, T: 'a> = T;
@@ -112,6 +146,20 @@ fn rows<'a, T: 'a, E: 'static>(
     Erased(rows)
 }
 
+/// Runs `resolve` on the contexts of the rows that have not failed.
+///
+/// The bypass works on streams, which the iterators on either side of it are made into.
+fn bypassed<'a, Context: 'a, Outcome: 'a, E: 'a>(
+    contexts: Rows<'a, Context, E>,
+    resolve: impl FnOnce(
+        Box<dyn Iterator<Item = Context> + 'a>,
+    ) -> Box<dyn Iterator<Item = Outcome> + 'a>,
+) -> impl Iterator<Item = Result<Outcome, E>> + 'a {
+    ReadyIterator(bypass(stream::iter(contexts), |contexts| {
+        stream::iter(resolve(Box::new(ReadyIterator(contexts))))
+    }))
+}
+
 /// The fallible adapter behind the pointer `P`, as an [`ErasedAdapter`].
 pub(super) struct Fallible<P>(pub(super) P);
 
@@ -140,8 +188,8 @@ where
         property_name: &Arc<str>,
         resolve_info: &ResolveInfo,
     ) -> ContextOutcomes<'vertex, Self, FieldValue, V> {
-        let outcomes = bypass(contexts.0, |contexts| {
-            self.0.resolve_property(Box::new(contexts), type_name, property_name, resolve_info)
+        let outcomes = bypassed(contexts.0, |contexts| {
+            self.0.resolve_property(contexts, type_name, property_name, resolve_info)
         });
         rows(outcomes.map(property_row))
     }
@@ -154,14 +202,8 @@ where
         parameters: &EdgeParameters,
         resolve_info: &ResolveEdgeInfo,
     ) -> ContextOutcomes<'vertex, Self, Neighbors<'vertex, Self>, V> {
-        rows(bypass(contexts.0, |contexts| {
-            self.0.resolve_neighbors(
-                Box::new(contexts),
-                type_name,
-                edge_name,
-                parameters,
-                resolve_info,
-            )
+        rows(bypassed(contexts.0, |contexts| {
+            self.0.resolve_neighbors(contexts, type_name, edge_name, parameters, resolve_info)
         }))
     }
 
@@ -172,8 +214,8 @@ where
         coerce_to_type: &Arc<str>,
         resolve_info: &ResolveInfo,
     ) -> ContextOutcomes<'vertex, Self, bool, V> {
-        let outcomes = bypass(contexts.0, |contexts| {
-            self.0.resolve_coercion(Box::new(contexts), type_name, coerce_to_type, resolve_info)
+        let outcomes = bypassed(contexts.0, |contexts| {
+            self.0.resolve_coercion(contexts, type_name, coerce_to_type, resolve_info)
         });
         rows(outcomes.flat_map(coercion_rows))
     }

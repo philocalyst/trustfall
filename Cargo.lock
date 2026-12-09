@@ -3782,6 +3782,8 @@ version = "0.8.2"
 dependencies = [
  "async-graphql-parser",
  "async-graphql-value",
+ "futures-core",
+ "futures-util",
  "globset",
  "itertools",
  "maplit",

@@ -13,13 +13,21 @@
 //! An expansion is given one row or neighbor at a time, so a failed one simply takes the place
 //! of the rows it would have been expanded into: see [`Expanded`].
 
-use std::{cell::RefCell, collections::VecDeque, iter, rc::Rc};
+use std::{
+    cell::RefCell,
+    collections::VecDeque,
+    pin::Pin,
+    rc::Rc,
+    task::{Context, Poll},
+};
+
+use futures_core::{Stream, ready};
 
 use super::erasure::Expansion;
 
 struct Bypass<Rows, T, E> {
     rows: Rows,
-    /// Whether `rows` has ended. It is not pulled from again once it has.
+    /// Whether `rows` has ended. It is not polled again once it has.
     ended: bool,
     /// A context taken from `rows` that the resolver has yet to pull.
     next_context: Option<T>,
@@ -30,37 +38,38 @@ struct Bypass<Rows, T, E> {
     failed: VecDeque<(usize, E)>,
 }
 
-impl<T, E, Rows: Iterator<Item = Result<T, E>>> Bypass<Rows, T, E> {
-    fn next_row(&mut self) -> Option<Result<T, E>> {
+impl<T, E, Rows: Stream<Item = Result<T, E>> + Unpin> Bypass<Rows, T, E> {
+    fn poll_row(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<T, E>>> {
         if self.ended {
-            return None;
+            return Poll::Ready(None);
         }
-        let row = self.rows.next();
+        let row = ready!(Pin::new(&mut self.rows).poll_next(cx));
         self.ended = row.is_none();
-        row
+        Poll::Ready(row)
     }
 }
 
 /// The contexts of the rows that have not failed, for a resolver to pull.
 pub(super) struct Healthy<Rows, T, E>(Rc<RefCell<Bypass<Rows, T, E>>>);
 
-impl<T, E, Rows: Iterator<Item = Result<T, E>>> Iterator for Healthy<Rows, T, E> {
+impl<T, E, Rows: Stream<Item = Result<T, E>> + Unpin> Stream for Healthy<Rows, T, E> {
     type Item = T;
 
-    fn next(&mut self) -> Option<T> {
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<T>> {
         let mut bypass = self.0.borrow_mut();
         let mut context = bypass.next_context.take();
         while context.is_none() {
-            match bypass.next_row()? {
-                Ok(row) => context = Some(row),
-                Err(error) => {
+            match ready!(bypass.poll_row(cx)) {
+                None => return Poll::Ready(None),
+                Some(Ok(row)) => context = Some(row),
+                Some(Err(error)) => {
                     let contexts_ahead = bypass.pulled;
                     bypass.failed.push_back((contexts_ahead, error));
                 }
             }
         }
         bypass.pulled += 1;
-        context
+        Poll::Ready(context)
     }
 }
 
@@ -72,56 +81,60 @@ pub(super) struct Rejoined<Rows, T, E, Outcomes> {
     produced: usize,
 }
 
-impl<T, E, Rows, Outcomes> Iterator for Rejoined<Rows, T, E, Outcomes>
+// No field is pinned in place, so this may move whatever the type of the outcomes is.
+impl<Rows, T, E, Outcomes: Unpin> Unpin for Rejoined<Rows, T, E, Outcomes> {}
+
+impl<T, E, Rows, Outcomes> Stream for Rejoined<Rows, T, E, Outcomes>
 where
-    Rows: Iterator<Item = Result<T, E>>,
-    Outcomes: Iterator,
+    Rows: Stream<Item = Result<T, E>> + Unpin,
+    Outcomes: Stream + Unpin,
 {
     type Item = Result<Outcomes::Item, E>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        let mut bypass = self.bypass.borrow_mut();
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = &mut *self;
+        let mut bypass = this.bypass.borrow_mut();
 
         // A failed row that the resolver has pulled past is next
         // once the outcomes of the contexts ahead of it have been produced.
         if let Some((contexts_ahead, _)) = bypass.failed.front()
-            && *contexts_ahead <= self.produced
+            && *contexts_ahead <= this.produced
         {
-            return bypass.failed.pop_front().map(|(_, error)| Err(error));
+            return Poll::Ready(bypass.failed.pop_front().map(|(_, error)| Err(error)));
         }
 
         // With no context left to resolve, the resolver would pull the next row. If that row
         // has failed, it is next, and nothing more is asked of the adapter in order to say so:
         // the resolver might otherwise pull any number of rows in search of a context.
-        if self.produced == bypass.pulled && bypass.next_context.is_none() {
-            match bypass.next_row() {
-                Some(Err(error)) => return Some(Err(error)),
+        if this.produced == bypass.pulled && bypass.next_context.is_none() {
+            match ready!(bypass.poll_row(cx)) {
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
                 Some(Ok(context)) => bypass.next_context = Some(context),
                 None => {}
             }
         }
 
-        // The resolver pulls contexts through `Healthy` while it runs,
+        // The resolver pulls contexts through `Healthy` while it is polled,
         // so the bypass must not be borrowed then.
         drop(bypass);
-        let outcome = self.outcomes.next();
-        let bypass = self.bypass.borrow();
+        let outcome = ready!(Pin::new(&mut this.outcomes).poll_next(cx));
+        let bypass = this.bypass.borrow();
 
         if outcome.is_some() {
             assert!(
-                self.produced < bypass.pulled,
+                this.produced < bypass.pulled,
                 "a resolver produced more outcomes than the contexts it was given",
             );
-            self.produced += 1;
+            this.produced += 1;
         } else {
             let resolved_every_context =
-                bypass.next_context.is_none() && self.produced == bypass.pulled;
+                bypass.next_context.is_none() && this.produced == bypass.pulled;
             assert!(
                 resolved_every_context,
                 "a resolver produced fewer outcomes than the contexts it was given",
             );
         }
-        outcome.map(Ok)
+        Poll::Ready(outcome.map(Ok))
     }
 }
 
@@ -131,8 +144,8 @@ pub(super) fn bypass<T, E, Rows, Outcomes>(
     resolve: impl FnOnce(Healthy<Rows, T, E>) -> Outcomes,
 ) -> Rejoined<Rows, T, E, Outcomes>
 where
-    Rows: Iterator<Item = Result<T, E>>,
-    Outcomes: Iterator,
+    Rows: Stream<Item = Result<T, E>> + Unpin,
+    Outcomes: Stream + Unpin,
 {
     let bypass = Rc::new(RefCell::new(Bypass {
         rows,
@@ -157,42 +170,49 @@ pub(super) struct Expanded<Rows, Neighbors, F, X, E> {
     failed_neighbor: Option<E>,
 }
 
-impl<T, E, X, Rows, Neighbors, F> Iterator for Expanded<Rows, Neighbors, F, X, E>
+// No field is pinned in place, so this may move whatever the types of `f` and the expansion are.
+impl<Rows: Unpin, Neighbors: Unpin, F, X, E> Unpin for Expanded<Rows, Neighbors, F, X, E> {}
+
+impl<T, E, X, Rows, Neighbors, F> Stream for Expanded<Rows, Neighbors, F, X, E>
 where
     X: Expansion,
-    Rows: Iterator<Item = Result<(T, Neighbors), E>>,
-    Neighbors: Iterator<Item = Result<X::Neighbor, E>>,
+    Rows: Stream<Item = Result<(T, Neighbors), E>> + Unpin,
+    Neighbors: Stream<Item = Result<X::Neighbor, E>> + Unpin,
     F: FnMut(T) -> X,
 {
     type Item = Result<X::Row, E>;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        if let Some(error) = self.failed_neighbor.take() {
-            return Some(Err(error));
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        if let Some(error) = this.failed_neighbor.take() {
+            return Poll::Ready(Some(Err(error)));
         }
         loop {
-            if let Some((expansion, neighbors)) = &mut self.current {
-                match neighbors.next() {
-                    Some(Ok(neighbor)) => return Some(Ok(expansion.neighbor(neighbor))),
+            if let Some((expansion, neighbors)) = &mut this.current {
+                match ready!(Pin::new(neighbors).poll_next(cx)) {
+                    Some(Ok(neighbor)) => {
+                        return Poll::Ready(Some(Ok(expansion.neighbor(neighbor))));
+                    }
                     Some(Err(error)) => {
                         let Some(row) = expansion.failed_neighbor() else {
-                            return Some(Err(error));
+                            return Poll::Ready(Some(Err(error)));
                         };
-                        self.failed_neighbor = Some(error);
-                        return Some(Ok(row));
+                        this.failed_neighbor = Some(error);
+                        return Poll::Ready(Some(Ok(row)));
                     }
                     None => {
                         let row = expansion.end();
-                        self.current = None;
+                        this.current = None;
                         if let Some(row) = row {
-                            return Some(Ok(row));
+                            return Poll::Ready(Some(Ok(row)));
                         }
                     }
                 }
             }
-            match self.rows.next()? {
-                Ok((row, neighbors)) => self.current = Some(((self.f)(row), neighbors)),
-                Err(error) => return Some(Err(error)),
+            match ready!(Pin::new(&mut this.rows).poll_next(cx)) {
+                Some(Ok((row, neighbors))) => this.current = Some(((this.f)(row), neighbors)),
+                Some(Err(error)) => return Poll::Ready(Some(Err(error))),
+                None => return Poll::Ready(None),
             }
         }
     }
@@ -230,45 +250,101 @@ pub(super) fn coercion_rows<Context, E>(
         Ok((context, Err(error))) => (Ok((context, false)), Some(Err(error))),
         Err(error) => (Err(error), None),
     };
-    iter::once(first).chain(second)
+    std::iter::once(first).chain(second)
 }
 
 #[cfg(test)]
-mod tests {
-    use std::{cell::Cell, collections::VecDeque, iter, mem, rc::Rc};
+pub(super) mod tests {
+    use std::{
+        cell::Cell,
+        future::Future,
+        mem,
+        pin::{Pin, pin},
+        rc::Rc,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+        task::{Context, Poll, Wake, Waker},
+    };
+
+    use futures_core::Stream;
+    use futures_util::{StreamExt, stream};
 
     use crate::interpreter::{
         bypass::{bypass, expand},
         erasure::Expansion,
     };
 
-    /// The rows that come out of a resolver which, before it resolves a context,
-    /// has pulled up to `ahead` of the contexts after it.
-    fn rejoined(rows: Vec<Result<u64, u64>>, ahead: usize) -> Vec<Result<u64, u64>> {
-        bypass(rows.into_iter(), |mut contexts| {
-            let mut pulled = VecDeque::new();
-            iter::from_fn(move || {
-                while pulled.len() <= ahead
-                    && let Some(context) = contexts.next()
-                {
-                    pulled.push_back(context);
-                }
-                pulled.pop_front()
-            })
-        })
-        .collect()
+    /// Suspends the given number of times before completing.
+    pub(in crate::interpreter) struct Suspend(pub(in crate::interpreter) u64);
+
+    impl Future for Suspend {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 == 0 {
+                return Poll::Ready(());
+            }
+            self.0 -= 1;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+
+    /// Polls the stream to its end, as an executor would: again only once it has been woken.
+    /// A stream that suspends without arranging that would never finish, and panics here instead.
+    pub(in crate::interpreter) fn collect<T>(stream: impl Stream<Item = T>) -> Vec<T> {
+        struct Woken(AtomicBool);
+
+        impl Wake for Woken {
+            fn wake(self: Arc<Self>) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+
+        let woken = Arc::new(Woken(AtomicBool::new(false)));
+        let waker = Waker::from(woken.clone());
+        let mut stream = pin!(stream);
+        let mut items = vec![];
+        loop {
+            woken.0.store(false, Ordering::Relaxed);
+            match stream.as_mut().poll_next(&mut Context::from_waker(&waker)) {
+                Poll::Ready(Some(item)) => items.push(item),
+                Poll::Ready(None) => return items,
+                Poll::Pending => assert!(
+                    woken.0.load(Ordering::Relaxed),
+                    "the stream suspended without arranging to be woken",
+                ),
+            }
+        }
+    }
+
+    /// The rows that come out of a resolver working on `concurrency` contexts at once,
+    /// where the contexts with smaller numbers take longer to resolve.
+    fn rejoined(rows: Vec<Result<u64, u64>>, concurrency: usize) -> Vec<Result<u64, u64>> {
+        collect(bypass(stream::iter(rows), |contexts| {
+            contexts
+                .map(|context| async move {
+                    Suspend(8 - context).await;
+                    context
+                })
+                .buffered(concurrency)
+        }))
     }
 
     #[test]
-    fn rows_keep_their_places_however_far_ahead_the_resolver_pulls() {
+    fn rows_keep_their_places_however_the_resolver_schedules_its_work() {
         // Every arrangement of up to six rows, each one failed or not.
         for len in 0..=6 {
             for failed in 0..1u64 << len {
                 let rows: Vec<_> =
                     (0..len).map(|i| if failed >> i & 1 == 1 { Err(i) } else { Ok(i) }).collect();
 
-                for ahead in 0..=rows.len() {
-                    assert_eq!(rejoined(rows.clone(), ahead), rows);
+                // A resolver that works on `n` contexts at once has pulled `n - 1` contexts
+                // past the one whose outcome is next, along with any failed rows among them.
+                for concurrency in 1..=rows.len() + 1 {
+                    assert_eq!(rejoined(rows.clone(), concurrency), rows);
                 }
             }
         }
@@ -277,21 +353,22 @@ mod tests {
     #[test]
     fn failed_rows_are_rejoined_without_pulling_the_rows_after_them() {
         let pulled = Rc::new(Cell::new(0));
-        let rows = [Err("first"), Err("second"), Ok(1)].into_iter().inspect({
+        let rows = stream::iter([Err("first"), Err("second"), Ok(1)]).inspect({
             let pulled = pulled.clone();
             move |_| pulled.set(pulled.get() + 1)
         });
         let mut rejoined = bypass(rows, |contexts| contexts);
 
-        assert_eq!(rejoined.next(), Some(Err("first")));
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert_eq!(rejoined.poll_next_unpin(cx), Poll::Ready(Some(Err("first"))));
         assert_eq!(pulled.get(), 1);
     }
 
     /// The outcomes of a resolver that breaks its contract, given two contexts.
-    fn outcomes_of<Outcomes: Iterator<Item = u8>>(
-        resolve: impl FnOnce(Box<dyn Iterator<Item = u8>>) -> Outcomes,
+    fn outcomes_of<Outcomes: Stream<Item = u8> + Unpin>(
+        resolve: impl FnOnce(stream::LocalBoxStream<'static, u8>) -> Outcomes,
     ) -> Vec<Result<u8, &'static str>> {
-        bypass([Ok(1), Ok(2)].into_iter(), |contexts| resolve(Box::new(contexts))).collect()
+        collect(bypass(stream::iter([Ok(1), Ok(2)]), |contexts| resolve(contexts.boxed_local())))
     }
 
     #[test]
@@ -309,7 +386,19 @@ mod tests {
     #[test]
     #[should_panic(expected = "more outcomes")]
     fn resolver_that_invents_an_outcome_is_caught() {
-        outcomes_of(|contexts| contexts.chain([3]));
+        outcomes_of(|contexts| contexts.chain(stream::iter([3])));
+    }
+
+    /// A stream of the `items` that suspends ahead of each.
+    fn suspending<T: 'static>(
+        items: impl IntoIterator<Item = T, IntoIter: 'static>,
+    ) -> stream::LocalBoxStream<'static, T> {
+        stream::iter(items)
+            .then(|item| async move {
+                Suspend(1).await;
+                item
+            })
+            .boxed_local()
     }
 
     const AHEAD: u64 = 100;
@@ -397,11 +486,14 @@ mod tests {
                 let rows: Vec<Row> = (0..len)
                     .map(|i| row(i.into(), shapes[sequence / shapes.len().pow(i) % shapes.len()]))
                     .collect();
-                let expanded: Vec<_> = expand(
-                    rows.clone().into_iter().map(|row| row.map(|(row, ns)| (row, ns.into_iter()))),
-                    |row| Pairs { row, failed: false },
-                )
-                .collect();
+                let rows_and_neighbors = rows
+                    .clone()
+                    .into_iter()
+                    .map(|row| row.map(|(row, neighbors)| (row, suspending(neighbors))));
+                let expanded = collect(expand(suspending(rows_and_neighbors), |row| Pairs {
+                    row,
+                    failed: false,
+                }));
                 assert_eq!(expanded, expected(&rows), "{rows:?}");
             }
         }
