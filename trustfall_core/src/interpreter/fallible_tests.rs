@@ -4,21 +4,34 @@
 //! was being resolved and never by when, so that the same items fail however the query is run.
 //!
 //! The tests with a query in them each pin down one decision about what a failure means,
-//! as exact output.
+//! as exact output. [`failures_only_replace_results`] then holds every test query to the rules
+//! that those decisions have in common.
 
 // The test adapter shares its records with the test through `Rc`, as the interpreter allows.
 #![allow(clippy::arc_with_non_send_sync)]
 
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc, sync::Arc};
+use std::{
+    cell::RefCell,
+    collections::BTreeMap,
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{Path, PathBuf},
+    rc::Rc,
+    sync::Arc,
+};
+
+use trustfall_filetests_macros::parameterize;
 
 use crate::{
     frontend::parse,
     interpreter::{
         Adapter, AsVertex, ContextIterator, ContextOutcomeIterator, FallibleAdapter,
-        ResolveEdgeInfo, ResolveInfo, VertexIterator, execution::try_interpret_ir,
+        ResolveEdgeInfo, ResolveInfo, VertexIterator,
+        execution::{interpret_ir, try_interpret_ir},
     },
     ir::{EdgeParameters, FieldValue, IndexedQuery},
     numbers_interpreter::{NumbersAdapter, NumbersVertex},
+    test_types::TestIRQueryResult,
 };
 
 pub(super) type Row = BTreeMap<Arc<str>, FieldValue>;
@@ -595,4 +608,72 @@ fn vertex_that_fails_to_coerce_in_recursion_is_kept_but_not_recursed_from() {
             divisor(3),
         ],
     );
+}
+
+/// The query and arguments of a test in `test_data/tests/valid_queries`.
+pub(super) fn corpus_query(base: &Path, stem: &str) -> (Arc<IndexedQuery>, Arguments) {
+    let mut path = PathBuf::from(base);
+    path.push(format!("{stem}.ir.ron"));
+    let test_query: TestIRQueryResult = ron::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let test_query = test_query.unwrap();
+    assert_eq!(test_query.schema_name, "numbers");
+
+    let arguments = test_query.arguments.into_iter().map(|(name, v)| (name.into(), v)).collect();
+    (Arc::new(test_query.ir_query.try_into().unwrap()), Arc::new(arguments))
+}
+
+/// Fails an arbitrary share of everything an adapter is asked for: from half of it
+/// for `seed` 0, which leaves little of a query to run, to a sixteenth of it for `seed` 3.
+pub(super) fn fails(seed: u32) -> impl Fn(&Fault) -> bool + Copy {
+    move |fault| {
+        let mut hasher = DefaultHasher::new();
+        (seed, fault).hash(&mut hasher);
+        hasher.finish().is_multiple_of(2 << seed)
+    }
+}
+
+/// In every test query, an adapter that could fail and does not produces the same results
+/// as one that cannot. With arbitrary failures:
+/// - A result is only ever replaced by an error: none is changed, reordered or invented,
+///   and none is left out before the first error, where nothing has failed yet.
+/// - The errors are the failures that the adapter reported, each produced once.
+/// - None of that depends on how many contexts a resolver pulls before it returns outcomes.
+#[parameterize("trustfall_core/test_data/tests/valid_queries")]
+fn failures_only_replace_results(base: &Path, stem: &str) {
+    let (query, arguments) = corpus_query(base, stem);
+    let all: Vec<Row> =
+        interpret_ir(Arc::new(NumbersAdapter::new()), query.clone(), arguments.clone())
+            .unwrap()
+            .collect();
+
+    let unfailing = run(FaultyAdapter::new(|_| false), &query, &arguments);
+    assert!(unfailing.iter().map(Result::as_ref).eq(all.iter().map(Ok)));
+
+    for seed in 0..4 {
+        let lazy = FaultyAdapter::new(fails(seed));
+        let reported = lazy.faults.reported.clone();
+        let rows = run(lazy, &query, &arguments);
+
+        let eager = FaultyAdapter { eager: true, ..FaultyAdapter::new(fails(seed)) };
+        assert_eq!(rows, run(eager, &query, &arguments));
+
+        let before_first_error = rows.iter().take_while(|row| row.is_ok()).count();
+        assert!(rows.iter().flatten().take(before_first_error).eq(&all[..before_first_error]));
+
+        // Whether the results can be made from `all` by leaving some of its rows out.
+        let mut remaining = all.iter();
+        let results_are_in_order =
+            rows.iter().flatten().all(|row| remaining.any(|candidate| candidate == row));
+        assert!(results_are_in_order, "{rows:#?}\nis not part of\n{all:#?}");
+
+        // Unlike the eager adapter, the lazy one resolves nothing until it is asked to, and it
+        // is not asked for anything once a result is known to have failed. So every failure
+        // that it reports must reach the results. That it is asked for nothing the query
+        // does not need is for the tests of each decision, and the traces, to show.
+        let mut errors: Vec<Fault> = rows.into_iter().filter_map(Result::err).collect();
+        let mut reported = reported.take();
+        errors.sort();
+        reported.sort();
+        assert_eq!(errors, reported);
+    }
 }
