@@ -105,8 +105,21 @@ where
         // so the bypass must not be borrowed then.
         drop(bypass);
         let outcome = self.outcomes.next();
+        let bypass = self.bypass.borrow();
+
         if outcome.is_some() {
+            assert!(
+                self.produced < bypass.pulled,
+                "a resolver produced more outcomes than the contexts it was given",
+            );
             self.produced += 1;
+        } else {
+            let resolved_every_context =
+                bypass.next_context.is_none() && self.produced == bypass.pulled;
+            assert!(
+                resolved_every_context,
+                "a resolver produced fewer outcomes than the contexts it was given",
+            );
         }
         outcome.map(Ok)
     }
@@ -260,6 +273,31 @@ mod tests {
 
         assert_eq!(rejoined.next(), Some(Err("first")));
         assert_eq!(pulled.get(), 1);
+    }
+
+    /// The outcomes of a resolver that breaks its contract, given two contexts.
+    fn outcomes_of<Outcomes: Iterator<Item = u8>>(
+        resolve: impl FnOnce(Box<dyn Iterator<Item = u8>>) -> Outcomes,
+    ) -> Vec<Result<u8, &'static str>> {
+        bypass([Ok(1), Ok(2)].into_iter(), |contexts| resolve(Box::new(contexts))).collect()
+    }
+
+    #[test]
+    #[should_panic(expected = "fewer outcomes")]
+    fn resolver_that_stops_before_its_last_context_is_caught() {
+        outcomes_of(|contexts| contexts.take(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "fewer outcomes")]
+    fn resolver_that_pulls_a_context_and_drops_it_is_caught() {
+        outcomes_of(|contexts| contexts.skip(1));
+    }
+
+    #[test]
+    #[should_panic(expected = "more outcomes")]
+    fn resolver_that_invents_an_outcome_is_caught() {
+        outcomes_of(|contexts| contexts.chain([3]));
     }
 
     const AHEAD: u64 = 100;
