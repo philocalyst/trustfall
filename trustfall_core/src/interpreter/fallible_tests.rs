@@ -511,3 +511,50 @@ fn fold_kept_for_its_size_fails_only_if_an_element_needed_to_decide_that_did() {
     );
     assert_eq!(results_with_arguments(query, arguments, [second.clone()]), [Err(second)]);
 }
+
+const SUCCESSORS: &str = r#"
+{
+    Two {
+        successor @recurse(depth: 2) {
+            value @output
+        }
+    }
+}"#;
+
+#[test]
+fn failed_first_neighbor_in_recursion_follows_the_vertex_it_neighbors() {
+    let fault = Fault::Neighbor(3, "successor".into());
+
+    assert_eq!(results(SUCCESSORS, [fault.clone()]), [row([("value", 2.into())]), Err(fault)]);
+}
+
+#[test]
+fn failed_neighbor_deeper_in_recursion_follows_the_vertices_before_it() {
+    let fault = Fault::Neighbor(4, "successor".into());
+
+    assert_eq!(
+        results(SUCCESSORS, [fault.clone()]),
+        [row([("value", 2.into())]), row([("value", 3.into())]), Err(fault)],
+    );
+}
+
+#[test]
+fn failed_later_neighbor_in_recursion_follows_its_siblings() {
+    // The divisors of 4 are 1 and 2.
+    let fault = Fault::Neighbor(2, "divisor".into());
+
+    assert_eq!(
+        results(
+            r#"
+{
+    Four {
+        divisor @recurse(depth: 1) {
+            value @output
+        }
+    }
+}"#,
+            [fault.clone()],
+        ),
+        [row([("value", 4.into())]), row([("value", 1.into())]), Err(fault)],
+    );
+}

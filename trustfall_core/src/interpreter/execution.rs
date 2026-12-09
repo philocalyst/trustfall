@@ -1242,8 +1242,13 @@ impl<Vertex: Clone + Debug> Expansion for RecursiveEdgeExpander<Vertex> {
     }
 
     fn failed_neighbor(&mut self) -> Option<DataContext<Vertex>> {
-        // A neighbor that failed fails the row it would have produced.
-        None
+        // The "self" context is a result regardless of what its neighbors are,
+        // and results precede those of their neighbors. If it is still here,
+        // it was going to ride on this neighbor: produce it now instead,
+        // suspended like any context that is not to be recursed from again.
+        let context = self.context.take()?;
+        self.neighbor_base = Some(context.split_and_move_to_vertex(None));
+        Some(context.ensure_suspended())
     }
 
     fn end(&mut self) -> Option<DataContext<Vertex>> {
