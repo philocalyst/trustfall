@@ -349,3 +349,54 @@ fn failed_filter_fails_the_result_it_would_have_discarded() {
         [row([("value", 19.into())]), row([("value", 20.into())]), Err(fault)],
     );
 }
+
+#[test]
+fn failed_edge_lookup_fails_once_and_failed_neighbor_fails_only_its_own_result() {
+    // The multiples of 2 are 4 and 6, none of which were found. Those of 3 are 6 and 9.
+    let lookup = Fault::Edge(2, "multiple".into());
+    let neighbor = Fault::Neighbor(9, "multiple".into());
+
+    assert_eq!(
+        results(
+            r#"
+{
+    Number(min: 2, max: 3) {
+        value @output
+
+        multiple(max: 3) {
+            multiple: value @output
+        }
+    }
+}"#,
+            [lookup.clone(), neighbor.clone()],
+        ),
+        [Err(lookup), row([("value", 3.into()), ("multiple", 6.into())]), Err(neighbor)],
+    );
+}
+
+#[test]
+fn failed_neighbor_of_optional_edge_is_not_a_missing_edge() {
+    // 0 has no predecessor, and gets a `null` for it. 1 has one that failed, and must not.
+    let fault = Fault::Neighbor(0, "predecessor".into());
+
+    assert_eq!(
+        results(
+            r#"
+{
+    Number(min: 0, max: 2) {
+        value @output
+
+        predecessor @optional {
+            predecessor: value @output
+        }
+    }
+}"#,
+            [fault.clone()],
+        ),
+        [
+            row([("value", 0.into()), ("predecessor", FieldValue::Null)]),
+            Err(fault),
+            row([("value", 2.into()), ("predecessor", 1.into())]),
+        ],
+    );
+}
