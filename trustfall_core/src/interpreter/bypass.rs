@@ -257,7 +257,7 @@ pub(super) fn coercion_rows<Context, E>(
 pub(super) mod tests {
     use std::{
         cell::Cell,
-        future::Future,
+        future::{self, Future},
         mem,
         pin::{Pin, pin},
         rc::Rc,
@@ -348,6 +348,27 @@ pub(super) mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn failed_row_does_not_wait_for_the_outcomes_behind_it() {
+        // The resolver finds the failed row while looking for a second context to work on.
+        let rows = stream::iter([Ok(1), Err("failed"), Ok(2)]);
+        let mut rejoined = bypass(rows, |contexts| {
+            contexts
+                .map(|context| async move {
+                    if context == 2 {
+                        future::pending::<()>().await;
+                    }
+                    context
+                })
+                .buffered(2)
+        });
+
+        let cx = &mut Context::from_waker(Waker::noop());
+        assert_eq!(rejoined.poll_next_unpin(cx), Poll::Ready(Some(Ok(1))));
+        assert_eq!(rejoined.poll_next_unpin(cx), Poll::Ready(Some(Err("failed"))));
+        assert_eq!(rejoined.poll_next_unpin(cx), Poll::Pending);
     }
 
     #[test]
