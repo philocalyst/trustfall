@@ -41,9 +41,6 @@ use std::{collections::BTreeMap, sync::Arc};
 
 /// Components needed to implement data providers.
 pub mod provider {
-    #[cfg(feature = "async")]
-    #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
-    pub use trustfall_core::interpreter::async_helpers;
     pub use trustfall_core::interpreter::basic_adapter::BasicAdapter;
     pub use trustfall_core::interpreter::{
         Adapter, AsVertex, CandidateValue, ContextIterator, ContextOutcomeIterator, DataContext,
@@ -55,6 +52,9 @@ pub mod provider {
     pub use trustfall_core::interpreter::{
         AsyncAdapter, ContextOutcomeStream, ContextStream, FallibleAsyncAdapter, VertexStream,
     };
+    #[cfg(feature = "async")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+    pub use trustfall_core::interpreter::{async_basic_adapter::AsyncBasicAdapter, async_helpers};
     pub use trustfall_core::ir::{EdgeParameters, Eid, Vid};
 
     // Helpers for common operations when building adapters.

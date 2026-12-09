@@ -342,3 +342,108 @@ mod helpers {
         assert_eq!(coercions, [true, false]);
     }
 }
+
+mod basic_adapter {
+    use std::{num::NonZeroUsize, sync::Arc};
+
+    use futures_util::stream;
+
+    use crate::{
+        frontend::parse,
+        interpreter::{
+            AsVertex, ContextOutcomeStream, ContextStream, Typename, VertexStream,
+            async_basic_adapter::AsyncBasicAdapter,
+            async_helpers::{resolve_coercion_with, resolve_property_with},
+            bypass::tests::collect,
+            execution::interpret_ir_async,
+        },
+        ir::{EdgeParameters, FieldValue},
+        numbers_interpreter::NumbersAdapter,
+    };
+
+    #[derive(Debug, Clone)]
+    struct Number(i64);
+
+    impl Typename for Number {
+        fn typename(&self) -> &'static str {
+            match self.0 {
+                ..2 => "Neither",
+                n if (2..n).all(|divisor| n % divisor != 0) => "Prime",
+                _ => "Composite",
+            }
+        }
+    }
+
+    /// The numbers of the numbers schema, without their names or edges.
+    struct Numbers;
+
+    impl<'a> AsyncBasicAdapter<'a> for Numbers {
+        type Vertex = Number;
+
+        fn resolve_starting_vertices(
+            &self,
+            edge_name: &str,
+            parameters: &EdgeParameters,
+        ) -> VertexStream<'a, Number> {
+            assert_eq!(edge_name, "Number");
+            let bound = |name| parameters[name].as_i64().unwrap();
+            Box::pin(stream::iter((bound("min")..=bound("max")).map(Number)))
+        }
+
+        fn resolve_property<V: AsVertex<Number> + 'a>(
+            &self,
+            contexts: ContextStream<'a, V>,
+            _type_name: &str,
+            property_name: &str,
+        ) -> ContextOutcomeStream<'a, V, FieldValue> {
+            assert_eq!(property_name, "value");
+            resolve_property_with(contexts, NonZeroUsize::MIN, |Number(n)| async move { n.into() })
+        }
+
+        fn resolve_neighbors<V: AsVertex<Number> + 'a>(
+            &self,
+            _contexts: ContextStream<'a, V>,
+            _type_name: &str,
+            edge_name: &str,
+            _parameters: &EdgeParameters,
+        ) -> ContextOutcomeStream<'a, V, VertexStream<'a, Number>> {
+            unreachable!("no query here has the edge {edge_name}")
+        }
+
+        fn resolve_coercion<V: AsVertex<Number> + 'a>(
+            &self,
+            contexts: ContextStream<'a, V>,
+            _type_name: &str,
+            coerce_to_type: &str,
+        ) -> ContextOutcomeStream<'a, V, bool> {
+            let coerce_to_type = coerce_to_type.to_owned();
+            resolve_coercion_with(contexts, NonZeroUsize::MIN, move |number: Number| {
+                let coerces = number.typename() == coerce_to_type;
+                async move { coerces }
+            })
+        }
+    }
+
+    #[test]
+    fn typename_comes_from_the_vertex_rather_than_the_property_resolver() {
+        let query = r#"
+{
+    Number(min: 1, max: 4) {
+        ... on Prime {
+            value @output
+            __typename @output
+        }
+    }
+}"#;
+        let query = parse(NumbersAdapter::new().schema(), query).unwrap();
+
+        let rows = collect(interpret_ir_async(Arc::new(Numbers), query, Arc::default()).unwrap());
+        let prime = |value: i64| {
+            [("value", FieldValue::from(value)), ("__typename", "Prime".into())]
+                .into_iter()
+                .map(|(name, value)| (name.into(), value))
+                .collect()
+        };
+        assert_eq!(rows, [prime(2), prime(3)]);
+    }
+}

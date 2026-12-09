@@ -14,6 +14,9 @@ use self::error::QueryArgumentsError;
 mod async_adapter;
 #[cfg(feature = "async")]
 #[cfg_attr(docsrs, doc(cfg(feature = "async")))]
+pub mod async_basic_adapter;
+#[cfg(feature = "async")]
+#[cfg_attr(docsrs, doc(cfg(feature = "async")))]
 pub mod async_helpers;
 #[cfg(all(test, feature = "async"))]
 mod async_tests;
