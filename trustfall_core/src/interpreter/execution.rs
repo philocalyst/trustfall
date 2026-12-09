@@ -16,7 +16,7 @@ use crate::{
 use super::{
     Adapter, AsVertex, DataContext, FallibleAdapter, InterpretedQuery, ResolveEdgeInfo,
     ResolveInfo, TaggedValue, ValueOrVec,
-    erasure::{ContextOutcomes, Contexts, Erased, ErasedAdapter, Erasure, Expansion},
+    erasure::{ContextOutcomes, Contexts, Erased, ErasedAdapter, Erasure, Eventually, Expansion},
     error::QueryArgumentsError,
     fallible::Fallible,
     filtering::apply_filter,
@@ -390,11 +390,13 @@ fn get_min_fold_count_limit(carrier: &mut QueryCarrier, fold: &IRFold) -> Option
 ///
 /// A fold with a failed element has failed as a whole, since leaving the element out would
 /// produce a fold that looks complete and is not. The element's error is then returned.
+#[allow(clippy::type_complexity)]
 fn collect_fold_elements<'query, E: Erasure, Vertex: Clone + Debug + 'query>(
     iterator: Erased<'query, E, DataContext<Vertex>>,
     max_fold_count_limit: &Option<usize>,
     min_fold_count_limit: &Option<usize>,
-) -> Result<Option<Vec<DataContext<Vertex>>>, E::Error> {
+) -> Eventually<'query, E, Result<Option<Vec<DataContext<Vertex>>>, E::Error>> {
+    let max_fold_count_limit = *max_fold_count_limit;
     let limit = match (max_fold_count_limit, min_fold_count_limit) {
         // If we must collect the fold up to our upperbound of `max_fold_count_limit`,
         // then we won't use our lowerbound of `min_fold_count_limit`, as by definition
@@ -416,14 +418,16 @@ fn collect_fold_elements<'query, E: Erasure, Vertex: Clone + Debug + 'query>(
         (None, None) => usize::MAX,
     };
 
-    let fold_elements = iterator.try_collect(limit)?;
-    if max_fold_count_limit.is_some_and(|limit| fold_elements.len() > limit) {
-        // There are more elements than the max size allowed by the filters on this fold.
-        // It's going to get filtered out anyway, so we can avoid materializing the rest.
-        return Ok(None);
-    }
+    iterator.try_collect(limit).then(move |fold_elements| {
+        let fold_elements = fold_elements?;
+        if max_fold_count_limit.is_some_and(|limit| fold_elements.len() > limit) {
+            // There are more elements than the max size allowed by the filters on this fold.
+            // It's going to get filtered out anyway, so we can avoid materializing the rest.
+            return Ok(None);
+        }
 
-    Ok(Some(fold_elements))
+        Ok(Some(fold_elements))
+    })
 }
 
 /// Whether this fold or any descendant produces an output.
@@ -602,26 +606,29 @@ fn compute_fold<'query, AdapterT: ErasedAdapter<'query> + 'query>(
         // This is not the same as having *zero* elements: nonexistent != empty.
         let fold_exists = context.vertices[&expanding_from_vid].is_some();
         let fold_elements = if fold_exists {
-            // N.B.: Note the `else` at the end here!
-            //       This lets us early-discard folds that failed a post-processing filter.
-            let Some(elements) =
-                collect_fold_elements(computed_iterator, &max_fold_size, &min_fold_size)?
-            else {
-                return Ok(None);
-            };
-            Some(elements)
+            collect_fold_elements(computed_iterator, &max_fold_size, &min_fold_size)
         } else {
-            None
+            Eventually::ready(Ok(Some(vec![])))
         };
 
-        context.folded_contexts.insert_or_error(fold_eid, fold_elements).unwrap();
+        // Collecting the fold's elements may have to wait, so the rest follows once it is done.
+        let moved_fold = moved_fold.clone();
+        fold_elements.then(move |fold_elements| {
+            // N.B.: Note the `else` here!
+            //       This lets us early-discard folds that failed a post-processing filter.
+            let Some(fold_elements) = fold_elements? else {
+                return Ok(None);
+            };
+            let fold_elements = fold_exists.then_some(fold_elements);
+            context.folded_contexts.insert_or_error(fold_eid, fold_elements).unwrap();
 
-        // Remove no-longer-needed imported tags.
-        for imported_tag in &moved_fold.imported_tags {
-            context.imported_tags.remove(imported_tag).unwrap();
-        }
+            // Remove no-longer-needed imported tags.
+            for imported_tag in &moved_fold.imported_tags {
+                context.imported_tags.remove(imported_tag).unwrap();
+            }
 
-        Ok(Some(context))
+            Ok(Some(context))
+        })
     });
 
     // Apply post-fold filters.
@@ -641,6 +648,7 @@ fn compute_fold<'query, AdapterT: ErasedAdapter<'query> + 'query>(
     // Compute the outputs from this fold.
     let mut output_names: Vec<Arc<str>> = fold.component.outputs.keys().cloned().collect();
     output_names.sort_unstable(); // to ensure deterministic resolve_property() ordering
+    let output_names: Arc<[Arc<str>]> = output_names.into();
 
     let cloned_adapter = adapter.clone();
     let mut cloned_carrier = carrier.clone();
@@ -682,7 +690,7 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
         // Don't bother trying to resolve property values on this @fold when it's empty.
         // Skip the adapter resolve_property() calls and add the empty output values directly.
         let fold_contains_elements = fold_elements.as_ref().map(|e| !e.is_empty()).unwrap_or(false);
-        if !fold_contains_elements {
+        let output_iterator = if !fold_contains_elements {
             // We need to make sure any outputs from any nested @fold components (recursively)
             // are set to the default value (empty list if the @fold existed and was empty,
             // null if it didn't exist because it was inside an @optional).
@@ -696,6 +704,7 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
                 }
                 queue.extend(inner_fold.component.folds.values());
             }
+            None
         } else {
             // Iterate through the elements of the fold and get the values we need.
             let mut output_iterator: Contexts<'query, AdapterT> = Erased::new(
@@ -728,9 +737,16 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
                 });
             }
 
+            Some(output_iterator)
+        };
+
+        // Receiving the resolved values may have to wait, so the rest follows once it is done.
+        let output_names = output_names.clone();
+        let folded_values = match output_iterator {
+            None => Eventually::ready(Ok(folded_values)),
             // An output that failed to resolve for one element fails the whole fold.
-            folded_values =
-                output_iterator.try_fold(folded_values, |folded_values, mut folded_context| {
+            Some(output_iterator) => {
+                output_iterator.try_fold(folded_values, move |folded_values, mut folded_context| {
                     for (key, value) in folded_context.folded_values {
                         folded_values
                             .entry(key)
@@ -756,17 +772,23 @@ mismatch on whether the fold below {expanding_from_vid:?} was inside an `@option
                             .expect("not a Vec")
                             .push(ValueOrVec::Value(value));
                     }
-                })?;
+                })
+            }
         };
+        folded_values.then(move |folded_values| {
+            let folded_values = folded_values?;
+            let prior_folded_values_count = ctx.folded_values.len();
+            let new_folded_values_count = folded_values.len();
+            ctx.folded_values.extend(folded_values);
 
-        let prior_folded_values_count = ctx.folded_values.len();
-        let new_folded_values_count = folded_values.len();
-        ctx.folded_values.extend(folded_values);
+            // Ensure the merged maps had disjoint keys.
+            assert_eq!(
+                ctx.folded_values.len(),
+                prior_folded_values_count + new_folded_values_count
+            );
 
-        // Ensure the merged maps had disjoint keys.
-        assert_eq!(ctx.folded_values.len(), prior_folded_values_count + new_folded_values_count);
-
-        Ok(ctx)
+            Ok(ctx)
+        })
     })
 }
 

@@ -57,6 +57,16 @@ impl<E: 'static> Erasure for FallibleBoxedIterators<E> {
         Box::new(expand(stage, f))
     }
 
+    type Later<'a, T: 'a> = T;
+
+    fn ready<'a, T: 'a>(value: T) -> T {
+        value
+    }
+
+    fn then<'a, T: 'a, U: 'a>(later: T, f: impl FnOnce(T) -> U + 'a) -> U {
+        f(later)
+    }
+
     fn try_map<'a, T: 'a, U: 'a>(
         stage: Self::Stage<'a, T>,
         mut f: impl FnMut(T) -> Result<U, E> + 'a,
@@ -83,10 +93,10 @@ impl<E: 'static> Erasure for FallibleBoxedIterators<E> {
         Ok(rows)
     }
 
-    fn try_fold<'a, T: 'a, A>(
+    fn try_fold<'a, T: 'a, A: 'a>(
         stage: Self::Stage<'a, T>,
         mut rows: A,
-        mut add: impl FnMut(&mut A, T),
+        mut add: impl FnMut(&mut A, T) + 'a,
     ) -> Result<A, E> {
         for row in stage {
             add(&mut rows, row?);

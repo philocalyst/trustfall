@@ -63,30 +63,44 @@ pub(super) trait Erasure: 'static {
         f: impl FnMut(T) -> X + 'a,
     ) -> Self::Stage<'a, X::Row>;
 
-    /// Like `map`, for an `f` that can also fail the row.
+    /// A value that may only be known once stages have been read further. Where stages never
+    /// suspend, it is the value itself: reading them is no more than a loop, and nothing waits.
+    type Later<'a, T: 'a>: 'a;
+
+    fn ready<'a, T: 'a>(value: T) -> Self::Later<'a, T>;
+
+    /// The value that `f` makes of `later`'s, once that is known.
+    fn then<'a, T: 'a, U: 'a>(
+        later: Self::Later<'a, T>,
+        f: impl FnOnce(T) -> U + 'a,
+    ) -> Self::Later<'a, U>;
+
+    /// Like `map`, for an `f` that can also fail the row, and that may have to read
+    /// other stages in order to do so.
     fn try_map<'a, T: 'a, U: 'a>(
         stage: Self::Stage<'a, T>,
-        f: impl FnMut(T) -> Result<U, Self::Error> + 'a,
+        f: impl FnMut(T) -> Self::Later<'a, Result<U, Self::Error>> + 'a,
     ) -> Self::Stage<'a, U>;
 
-    /// Like `filter_map`, for an `f` that can also fail the row.
+    /// Like `filter_map`, for an `f` that can also fail the row, and that may have to read
+    /// other stages in order to decide.
     fn try_filter_map<'a, T: 'a, U: 'a>(
         stage: Self::Stage<'a, T>,
-        f: impl FnMut(T) -> Result<Option<U>, Self::Error> + 'a,
+        f: impl FnMut(T) -> Self::Later<'a, Result<Option<U>, Self::Error>> + 'a,
     ) -> Self::Stage<'a, U>;
 
     /// Collects up to `limit` rows, stopping at the first that failed.
     fn try_collect<'a, T: 'a>(
         stage: Self::Stage<'a, T>,
         limit: usize,
-    ) -> Result<Vec<T>, Self::Error>;
+    ) -> Self::Later<'a, Result<Vec<T>, Self::Error>>;
 
     /// Adds every row of the stage to `rows` with `add`, stopping at the first that failed.
-    fn try_fold<'a, T: 'a, A>(
+    fn try_fold<'a, T: 'a, A: 'a>(
         stage: Self::Stage<'a, T>,
         rows: A,
-        add: impl FnMut(&mut A, T),
-    ) -> Result<A, Self::Error>;
+        add: impl FnMut(&mut A, T) + 'a,
+    ) -> Self::Later<'a, Result<A, Self::Error>>;
 }
 
 /// How a row becomes rows, one for each of its neighbors and perhaps one more at the end.
@@ -106,6 +120,21 @@ pub(super) trait Expansion {
 
     /// The row to produce once there are no more neighbors, if there is one.
     fn end(&mut self) -> Option<Self::Row>;
+}
+
+/// A value that may only be known once stages have been read further, as `E` represents it.
+///
+/// Like [`Erased`], this lets Rust infer `E`.
+pub(super) struct Eventually<'a, E: Erasure, T: 'a>(pub(super) E::Later<'a, T>);
+
+impl<'a, E: Erasure, T: 'a> Eventually<'a, E, T> {
+    pub(super) fn ready(value: T) -> Self {
+        Self(E::ready(value))
+    }
+
+    pub(super) fn then<U: 'a>(self, f: impl FnOnce(T) -> U + 'a) -> Eventually<'a, E, U> {
+        Eventually(E::then(self.0, f))
+    }
 }
 
 /// A stage of a query's pipeline, with its type erased by `E`.
@@ -139,26 +168,30 @@ impl<'a, E: Erasure, T: 'a> Erased<'a, E, T> {
 
     pub(super) fn try_map<U: 'a>(
         self,
-        f: impl FnMut(T) -> Result<U, E::Error> + 'a,
+        mut f: impl FnMut(T) -> Eventually<'a, E, Result<U, E::Error>> + 'a,
     ) -> Erased<'a, E, U> {
-        Erased(E::try_map(self.0, f))
+        Erased(E::try_map(self.0, move |row| f(row).0))
     }
 
     pub(super) fn try_filter_map<U: 'a>(
         self,
-        f: impl FnMut(T) -> Result<Option<U>, E::Error> + 'a,
+        mut f: impl FnMut(T) -> Eventually<'a, E, Result<Option<U>, E::Error>> + 'a,
     ) -> Erased<'a, E, U> {
-        Erased(E::try_filter_map(self.0, f))
+        Erased(E::try_filter_map(self.0, move |row| f(row).0))
     }
 
     /// Collects up to `limit` rows, stopping at the first that failed.
-    pub(super) fn try_collect(self, limit: usize) -> Result<Vec<T>, E::Error> {
-        E::try_collect(self.0, limit)
+    pub(super) fn try_collect(self, limit: usize) -> Eventually<'a, E, Result<Vec<T>, E::Error>> {
+        Eventually(E::try_collect(self.0, limit))
     }
 
     /// Adds every row to `rows` with `add`, stopping at the first that failed.
-    pub(super) fn try_fold<A>(self, rows: A, add: impl FnMut(&mut A, T)) -> Result<A, E::Error> {
-        E::try_fold(self.0, rows, add)
+    pub(super) fn try_fold<A: 'a>(
+        self,
+        rows: A,
+        add: impl FnMut(&mut A, T) + 'a,
+    ) -> Eventually<'a, E, Result<A, E::Error>> {
+        Eventually(E::try_fold(self.0, rows, add))
     }
 }
 
@@ -278,6 +311,16 @@ impl Erasure for BoxedIterators {
         Box::new(Expanded { rows: stage, f, current: None })
     }
 
+    type Later<'a, T: 'a> = T;
+
+    fn ready<'a, T: 'a>(value: T) -> T {
+        value
+    }
+
+    fn then<'a, T: 'a, U: 'a>(later: T, f: impl FnOnce(T) -> U + 'a) -> U {
+        f(later)
+    }
+
     fn try_map<'a, T: 'a, U: 'a>(
         stage: Self::Stage<'a, T>,
         mut f: impl FnMut(T) -> Result<U, Infallible> + 'a,
@@ -305,10 +348,10 @@ impl Erasure for BoxedIterators {
         Ok(stage.take(limit).collect())
     }
 
-    fn try_fold<'a, T: 'a, A>(
+    fn try_fold<'a, T: 'a, A: 'a>(
         stage: Self::Stage<'a, T>,
         mut rows: A,
-        mut add: impl FnMut(&mut A, T),
+        mut add: impl FnMut(&mut A, T) + 'a,
     ) -> Result<A, Infallible> {
         for row in stage {
             add(&mut rows, row);
