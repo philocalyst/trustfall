@@ -605,7 +605,6 @@ dependencies = [
  "async-graphql-value",
  "base64 0.23.1",
  "consecrates",
- "csv",
  "futures-executor",
  "hn_api",
  "itertools",
@@ -2924,7 +2923,6 @@ version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
- "ron",
  "schemaless",
  "serde",
  "serde_json",
@@ -3862,7 +3860,6 @@ dependencies = [
  "gloo-utils",
  "js-sys",
  "maplit",
- "ron",
  "serde",
  "serde_json",
  "trustfall_core",
